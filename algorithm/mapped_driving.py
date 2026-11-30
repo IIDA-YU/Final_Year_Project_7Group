@@ -9,6 +9,7 @@ from pycozmo.robot import MAX_LIFT_HEIGHT, MIN_LIFT_HEIGHT
 from algorithm.mapping.drive_limits import heading_vector, rotate_point
 from algorithm.mapping.drive_map import POWER_CUBE_SIDE_MM
 from algorithm.table_roaming import (
+    TURN_SPEED,
     TURN_TOLERANCE_DEG,
     angle_difference,
     drive_in_background,
@@ -65,6 +66,9 @@ PICKUP_CHECK_HEIGHTS = ((MAX_LIFT_HEIGHT.mm, (43.0, 22.0)), (85.0, (43.0,)), (70
 CARRY_OFFSET_MM = 52.5
 CARRY_EDGE_MARGIN_MM = POWER_CUBE_SIDE_MM / sqrt(2.0) + STOP_MARGIN_MM
 CARRY_STEP_MM = 60.0
+CARRY_MAX_HEADING_ERROR_DEG = 8.0
+CARRY_TURN_ATTEMPTS = 3
+CARRY_CORRECTION_TURN_SPEED_MMPS = 22.0
 GOAL_TOLERANCE_MM = 12.0
 GOAL_ADJUSTMENT_MM = 8.0
 PUT_DOWN_BACKOFF_MM = 30.0
@@ -199,12 +203,12 @@ def _bearing(position, target):
     return degrees(atan2(target[1] - position[1], target[0] - position[0]))
 
 
-def _turn_toward(robot, read, state, table, inset, heading, *, tolerance=TURN_TOLERANCE_DEG):
+def _turn_toward(robot, read, state, table, inset, heading, *, tolerance=TURN_TOLERANCE_DEG, speed=TURN_SPEED):
     change = angle_difference(heading, state.heading_deg)
     if abs(change) <= tolerance:
         return state
     _require_turn_room(table, state, inset)
-    return turn_in_place(robot, read, state, 1 if change > 0 else -1, abs(change), tolerance=tolerance)
+    return turn_in_place(robot, read, state, 1 if change > 0 else -1, abs(change), tolerance=tolerance, speed=speed)
 
 
 def _advance_step(robot, read, state, distance, *, speed=FORWARD_SPEED_MMPS):
@@ -539,28 +543,34 @@ def _delivery_approach(table, inset, position, heading, goal):
 
 def _move_carrying(robot, read, state, table, inset, target, *, stop_short=0.0):
     tolerance = PRECISE_TURN_TOLERANCE_DEG if stop_short else TURN_TOLERANCE_DEG
-    while dist(state.position, target) > stop_short + MIN_STEP_MM:
-        heading = _bearing(state.position, target)
-        if not _carry_turn_is_clear(table, inset, state.position, state.heading_deg, heading):
-            if stop_short:
+    while True:
+        # 制動後の車体位置と向きから、次の旋回が必要かを見直す。
+        for attempt in range(CARRY_TURN_ATTEMPTS + 1):
+            remaining = dist(state.position, target) - stop_short
+            if remaining <= MIN_STEP_MM:
+                return state
+            heading = _bearing(state.position, target)
+            error = angle_difference(heading, state.heading_deg)
+            if abs(error) <= (tolerance if attempt == 0 else CARRY_MAX_HEADING_ERROR_DEG):
                 break
-            raise RuntimeError("机の端に近く、運搬中に安全に旋回できません。")
-        state = _turn_toward(robot, read, state, table, inset, heading, tolerance=tolerance)
-        if abs(angle_difference(_bearing(state.position, target), state.heading_deg)) > 8.0:
-            raise RuntimeError("運搬中に目標へ向きを合わせられませんでした。")
-        remaining = dist(state.position, target) - stop_short
-        if remaining <= MIN_STEP_MM:
-            break
+            if attempt == CARRY_TURN_ATTEMPTS:
+                raise RuntimeError(f"運搬中に目標へ向きを合わせられませんでした。残り角度 {error:+.1f}°。")
+            if not _carry_turn_is_clear(table, inset, state.position, state.heading_deg, heading):
+                if stop_short:
+                    return state
+                raise RuntimeError("机の端に近く、運搬中に安全に旋回できません。")
+            speed = TURN_SPEED if attempt == 0 else CARRY_CORRECTION_TURN_SPEED_MMPS
+            state = _turn_toward(robot, read, state, table, inset, heading, tolerance=tolerance, speed=speed)
+
         cube = _ahead(state.position, state.heading_deg, CARRY_OFFSET_MM)
         robot_room = table.approaching_edge(state.position, state.heading_deg, inset_mm=inset).travel_mm
         cube_room = table.approaching_edge(cube, state.heading_deg, inset_mm=CARRY_EDGE_MARGIN_MM).travel_mm
         step = min(CARRY_STEP_MM, remaining, min(robot_room, cube_room) - STOP_MARGIN_MM)
         if step < MIN_STEP_MM:
             if stop_short:
-                break
+                return state
             raise RuntimeError("運搬中に前方の余裕が足りなくなりました。")
         state = _advance_step(robot, read, state, step)
-    return state
 
 
 def _carry_leg_is_clear(table, inset, position, heading, destination):
