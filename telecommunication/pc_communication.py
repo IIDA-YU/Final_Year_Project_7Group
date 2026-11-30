@@ -7,14 +7,11 @@ import threading
 import time
 
 
-# =========================================================
-# Windows 向け Winsock2 Bluetooth (AF_BTH) ラッパー
-# 標準の socket に AF_BTH が無くても ctypes 経由で直接 Bluetooth 通信を行う
-# =========================================================
 AF_BTH = 32
 BTHPROTO_RFCOMM = 3
 INVALID_SOCKET = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
 FIONBIO = 0x8004667E
+MAX_PACKET_BYTES = 65536
 
 
 class SOCKADDR_BTH(ctypes.Structure):
@@ -88,7 +85,6 @@ class _WinBluetoothHelper:
         return ":".join(hex_str[i : i + 2] for i in range(0, 12, 2))
 
     def get_local_bt_mac_from_os(self):
-        """ソケットが 00:00:00:00:00:00 を返した場合の補完用"""
         try:
             import subprocess
 
@@ -117,7 +113,7 @@ class _WinBluetoothHelper:
 
         addr = SOCKADDR_BTH()
         addr.addressFamily = AF_BTH
-        addr.btAddr = 0  # BDADDR_ANY
+        addr.btAddr = 0
         addr.port = channel
 
         if self.ws2.bind(handle, ctypes.byref(addr), ctypes.sizeof(addr)) != 0:
@@ -149,7 +145,7 @@ class _WinBluetoothHelper:
         )
         if client_handle == INVALID_SOCKET:
             err = self.ws2.WSAGetLastError()
-            if err == 10035:  # WSAEWOULDBLOCK
+            if err == 10035:
                 return None, None
             raise OSError(f"Bluetooth acceptエラー (WSAError: {err})")
 
@@ -159,7 +155,7 @@ class _WinBluetoothHelper:
         sender_bt = self.btaddr_to_str(client_addr.btAddr)
         return py_sock, sender_bt
 
-    def connect_client(self, target_bt_str, channel, timeout=2.5):
+    def connect_client(self, target_bt_str, channel, timeout=3.0):
         handle = self.ws2.socket(AF_BTH, socket.SOCK_STREAM, BTHPROTO_RFCOMM)
         if handle == INVALID_SOCKET:
             err = self.ws2.WSAGetLastError()
@@ -185,6 +181,31 @@ class _WinBluetoothHelper:
 
 
 _BT_HELPER = _WinBluetoothHelper()
+
+
+def _recv_json_packet(sock):
+    """分割受信に対応し、改行区切り（または完結したJSON）1件を復元する。"""
+    chunks = []
+    total = 0
+    while total < MAX_PACKET_BYTES:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if b"\n" in chunk:
+            break
+        raw_try = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+        if raw_try.endswith("}"):
+            try:
+                return json.loads(raw_try)
+            except json.JSONDecodeError:
+                continue
+
+    raw = b"".join(chunks).decode("utf-8").strip()
+    if not raw:
+        return None
+    return json.loads(raw.splitlines()[0])
 
 
 class CoordCommunication:
@@ -225,7 +246,6 @@ class CoordCommunication:
         self._lock = threading.Lock()
 
     def stop(self):
-        """待ち受けサーバーを安全に停止する。"""
         self.running = False
 
     @staticmethod
@@ -283,7 +303,7 @@ class CoordCommunication:
             "x": final_x,
             "y": final_y,
             "timestamp": time.time(),
-            "extra": extra_data or cb_dict.get("extra", {}),
+            "extra": extra_data if extra_data is not None else cb_dict.get("extra", {}),
         }
 
     def _record_peer_packet(self, msg, addr_label, via_label="TCP"):
@@ -299,10 +319,18 @@ class CoordCommunication:
         x = float(msg.get("x", 0.0))
         y = float(msg.get("y", 0.0))
         extra = msg.get("extra", {})
+        suffix = ""
+        if isinstance(extra, dict) and extra.get("type") == "pheromone_sync":
+            cell_n = len(extra.get("cells", []))
+            best_len = extra.get("best_len")
+            best_str = f", 最短={best_len / 10:.1f}cm" if best_len else ""
+            suffix = f" | フェロモン: {cell_n}マス{best_str}"
+        elif extra:
+            suffix = f" | 追加情報: {extra}"
+
         print(
             f"🔄 [{time.strftime('%H:%M:%S')}] すれ違い相互通信成立({via_label})！ "
-            f"相手: {peer_id} ({addr_label}) | 受信座標: X={x:>6.1f}, Y={y:>6.1f}"
-            + (f" | 追加情報: {extra}" if extra else "")
+            f"相手: {peer_id} ({addr_label}) | 座標: X={x:>6.1f}, Y={y:>6.1f}{suffix}"
         )
 
         if callable(self.on_receive_info_cb):
@@ -372,12 +400,11 @@ class CoordCommunication:
 
     def _handle_client(self, conn, sender_addr):
         with conn:
-            conn.settimeout(1.5)
+            conn.settimeout(2.5)
             try:
-                data = conn.recv(4096)
-                if not data:
+                msg = _recv_json_packet(conn)
+                if not msg:
                     return
-                msg = json.loads(data.decode("utf-8"))
 
                 via = "Bluetooth" if self._is_bluetooth_addr(sender_addr) else "TCP"
                 if sender_addr != "127.0.0.1":
@@ -396,7 +423,10 @@ class CoordCommunication:
                     ):
                         my_reply["x"] = float(msg.get("x", 0.0))
                         my_reply["y"] = float(msg.get("y", 0.0))
-                    conn.sendall(json.dumps(my_reply).encode("utf-8"))
+                    payload = (
+                        json.dumps(my_reply, separators=(",", ":")) + "\n"
+                    ).encode("utf-8")
+                    conn.sendall(payload)
             except Exception as e:
                 print(f"応答処理エラー ({sender_addr}): {e}")
 
@@ -413,21 +443,23 @@ class CoordCommunication:
 
         try:
             if is_bt and not is_self_bt:
-                s = _BT_HELPER.connect_client(bt_addr, self.bt_channel, timeout=2.5)
+                s = _BT_HELPER.connect_client(bt_addr, self.bt_channel, timeout=3.0)
                 label_addr = bt_addr
                 via_label = "Bluetooth"
             else:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(0.8)
+                s.settimeout(1.5)
                 s.connect(("127.0.0.1" if is_self_bt else target_ip, self.port))
                 label_addr = bt_addr if is_self_bt else target_ip
                 via_label = "BT自己ループバック" if is_self_bt else "TCP"
 
             with s:
-                s.sendall(json.dumps(my_packet).encode("utf-8"))
-                reply_raw = s.recv(4096)
-                if reply_raw:
-                    peer_msg = json.loads(reply_raw.decode("utf-8"))
+                payload = (
+                    json.dumps(my_packet, separators=(",", ":")) + "\n"
+                ).encode("utf-8")
+                s.sendall(payload)
+                peer_msg = _recv_json_packet(s)
+                if peer_msg:
                     if (
                         (label_addr == "127.0.0.1" or is_self_bt)
                         and float(peer_msg.get("x", 0.0)) == 0.0
@@ -464,15 +496,15 @@ class CoordCommunication:
                 s.connect(("127.0.0.1" if is_self_bt else target_ip, self.port))
 
             with s:
-                s.sendall(json.dumps(packet).encode("utf-8"))
+                s.sendall(
+                    (json.dumps(packet, separators=(",", ":")) + "\n").encode("utf-8")
+                )
                 return True
         except Exception:
             return False
 
 
 if __name__ == "__main__":
-    # Cozmoに接続せずPC同士で通信テストしたい場合:
-    # python -m telecommunication.pc_communication
     from telecommunication.config import TELECOM_CONFIG
 
     mode = input("通信単体テスト (1:受信待ち受け / 2:送信テスト): ").strip()

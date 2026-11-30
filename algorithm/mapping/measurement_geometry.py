@@ -11,8 +11,8 @@ from algorithm.mapping.table_bounds import TableBounds, rectangle_bounds
 MIN_BASELINE_SPAN_MM = 125.0
 MIN_SEGMENT_MM = 60.0
 MAX_RESIDUAL_MM = 12.0
-MAX_SEGMENT_ANGLE_DEG = 6.0
-MAX_BASELINE_UNCERTAINTY_DEG = 3.0
+MAX_SEGMENT_ANGLE_DEG = 12.0
+MAX_BASELINE_UNCERTAINTY_DEG = 7.0
 MAX_SKEW_DEG = 35.0
 MIN_TABLE_SIDE_MM = 160.0
 
@@ -58,18 +58,28 @@ def fit_baseline(first, middle, last, initial_heading):
     projected = [rotate_point(point, -normal) for point in points]
     offsets, along = zip(*projected)
     offset = mean(offsets)
+    residual = max(abs(value - offset) for value in offsets)
     if not along[0] > along[1] > along[2] or min(dist(first, middle), dist(middle, last)) < MIN_SEGMENT_MM:
         raise RuntimeError("基準辺の①②③が順に並んでいないか、点間隔が足りません。")
     if along[0] - along[2] < MIN_BASELINE_SPAN_MM:
         raise RuntimeError("基準辺の①③間隔が足りません。")
-    if max(abs(value - offset) for value in offsets) > MAX_RESIDUAL_MM:
-        raise RuntimeError("基準辺の3点が同じ直線上にありません。")
+    if residual > MAX_RESIDUAL_MM:
+        raise RuntimeError(
+            f"基準辺の3点が同じ直線上にありません。(最大ズレ={residual:.1f}mm)"
+        )
 
     angles = [degrees(atan2(b[1] - a[1], b[0] - a[0])) for a, b in ((first, middle), (middle, last))]
+    angle_diff = abs(angle_error(*angles))
     deviation = max(abs(offsets[0] - offsets[1]), abs(offsets[1] - offsets[2]))
     uncertainty = degrees(atan2(deviation, dist(first, last) / 2))
-    if abs(angle_error(*angles)) > MAX_SEGMENT_ANGLE_DEG or uncertainty > MAX_BASELINE_UNCERTAINTY_DEG:
-        raise RuntimeError("基準辺の2区間の向きが一致せず、角度を確定できません。")
+    print(
+        f"基準辺チェック: 2区間角度差={angle_diff:.1f}° / 段差ズレ={deviation:.1f}mm / 不確かさ={uncertainty:.1f}°"
+    )
+    if angle_diff > MAX_SEGMENT_ANGLE_DEG or uncertainty > MAX_BASELINE_UNCERTAINTY_DEG:
+        raise RuntimeError(
+            "基準辺の2区間の向きが一致せず、角度を確定できません。"
+            f" (角度差={angle_diff:.1f}°, 段差ズレ={deviation:.1f}mm)"
+        )
 
     return Baseline(normal, tangent, offset, along[2], along[0])
 

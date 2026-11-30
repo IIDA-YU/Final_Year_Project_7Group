@@ -7,6 +7,7 @@ from time import monotonic
 from pycozmo.robot import TRACK_WIDTH
 
 from algorithm.mapping.drive_limits import rotate_point
+from algorithm.mapping.drive_map import PAWN_MERGE_DISTANCE_MM
 from algorithm.pawn_avoidance import (
     BYPASS_EXIT_MM,
     FRONT_MM,
@@ -17,7 +18,7 @@ from algorithm.pawn_avoidance import (
     plan_bypass,
     turn_clears_pawns,
 )
-from algorithm.pawn_confirmation import PAWN_MATCH_DISTANCE_MM, PawnConfirmation
+from algorithm.pawn_confirmation import PawnConfirmation
 from algorithm.table_roaming import (
     TURN_ANGLES,
     angle_difference,
@@ -104,6 +105,8 @@ def _navigate(robot, read, drive_map, *, pawn_camera=None):
         if min(table.clearances(sensor)) <= MIN_SENSOR_CLEARANCE_MM + STOP_MARGIN_MM:
             raise RuntimeError("センサーが机の端に近づきすぎました。マップとCozmoの位置を確認してください。")
 
+        pawns = drive_map.pawn_positions()
+
         if pawn_camera is not None:
             vision_enabled, frames = pawn_camera.read_frames()
             now = monotonic()
@@ -121,7 +124,7 @@ def _navigate(robot, read, drive_map, *, pawn_camera=None):
                 for raw_point in frame.positions:
                     point = align_position(raw_point)
                     if min(table.clearances(point)) >= -PAWN_RADIUS_MM and all(
-                        dist(point, known) > PAWN_MATCH_DISTANCE_MM for known in pawns
+                        dist(point, known) > PAWN_MERGE_DISTANCE_MM for known in pawns
                     ):
                         points.append(point)
                 points.sort(key=lambda point: dist(point, position))

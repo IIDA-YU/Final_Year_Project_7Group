@@ -1,4 +1,4 @@
-"""ArUcoマーカーを検知し、すれ違い距離内で双方向通信を行う。"""
+"""ArUcoマーカーを検知し、すれ違い距離内で双方向通信（フェロモン共有）を行う。"""
 
 import threading
 import time
@@ -67,7 +67,6 @@ class ArucoCoordinateTracker:
         if self.comm.get_local_info_cb is None:
             self.comm.get_local_info_cb = self._get_live_pose
 
-        # ArUco検知の初期設定（OpenCV新旧両対応）
         self.aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         if hasattr(cv2.aruco, "DetectorParameters"):
             self.parameters = cv2.aruco.DetectorParameters()
@@ -104,6 +103,7 @@ class ArucoCoordinateTracker:
                         "id": data.get("id", self.robot_id),
                         "x": float(data["x"]),
                         "y": float(data["y"]),
+                        "extra": data.get("extra", {}),
                     }
             except Exception:
                 pass
@@ -113,8 +113,9 @@ class ArucoCoordinateTracker:
                 "id": self.robot_id,
                 "x": float(self.cli.pose.position.x),
                 "y": float(self.cli.pose.position.y),
+                "extra": {},
             }
-        return {"id": self.robot_id, "x": 0.0, "y": 0.0}
+        return {"id": self.robot_id, "x": 0.0, "y": 0.0, "extra": {}}
 
     def _estimate_marker_distance(self, pts):
         w_px = float(np.linalg.norm(pts[0] - pts[1]))
@@ -189,19 +190,21 @@ class ArucoCoordinateTracker:
                                 pose_info = self._get_live_pose()
                                 my_x = float(pose_info["x"])
                                 my_y = float(pose_info["y"])
+                                extra_data = pose_info.get("extra", {})
 
                                 print(
                                     f"🎯 すれ違い検知！Cozmo (ID: {marker_id}, 距離: 約{dist_mm:.0f}mm) "
-                                    f"とリアルタイム相互通信を開始 -> {target_addr}"
+                                    f"とフェロモン相互通信を開始 -> {target_addr}"
                                 )
 
-                                def exchange_task(m_id, addr, mx, my):
+                                def exchange_task(m_id, addr, mx, my, extra):
                                     try:
                                         peer_reply = self.comm.exchange_data(
                                             target_ip=addr,
                                             x=mx,
                                             y=my,
                                             robot_id=self.robot_id,
+                                            extra_data=extra,
                                         )
                                         if peer_reply:
                                             self.last_exchange_times[m_id] = time.time()
@@ -221,7 +224,7 @@ class ArucoCoordinateTracker:
 
                                 threading.Thread(
                                     target=exchange_task,
-                                    args=(marker_id, target_addr, my_x, my_y),
+                                    args=(marker_id, target_addr, my_x, my_y, extra_data),
                                     daemon=True,
                                 ).start()
 

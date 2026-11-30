@@ -1,4 +1,4 @@
-"""すれ違い相互通信（Bluetooth / TCP）とArUco検知の設定。"""
+"""すれ違い相互通信（Bluetooth / TCP）・ArUco検知・フェロモン設定。"""
 
 from dataclasses import dataclass, field
 from typing import Optional
@@ -23,12 +23,16 @@ class TelecomConfig:
     encounter_dist_max_mm: float = 450.0
     cooldown_sec: float = 4.0
 
+    # フェロモン設定
+    pheromone_cell_mm: float = 40.0
+    load_saved_pheromone: bool = False  # Trueにすると前回保存のフェロモンを引き継ぐ
+
 
 # ---------------------------------------------------------
 # 機体・PCごとに変更する設定
 # ---------------------------------------------------------
 TELECOM_CONFIG = TelecomConfig(
-    robot_id="Cozmo-A",
+    robot_id="Cozmo-A",  # 2台目PCでは "Cozmo-B" に変更
     listen_port=50007,
     bt_channel=22,
     target_addr_dict={
@@ -38,6 +42,7 @@ TELECOM_CONFIG = TelecomConfig(
         4: "192.168.1.13",
         5: "192.168.1.14",
     },
-    # 他PCへ0.2秒ごとに定期送信したい場合のみアドレスを設定（不要なら None）
     periodic_target_addr=None,
+    pheromone_cell_mm=40.0,
+    load_saved_pheromone=False,
 )

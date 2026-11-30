@@ -2,7 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
-from math import cos, isfinite, radians, sin
+from math import cos, dist, isfinite, radians, sin
 from threading import Lock
 
 from algorithm.mapping.drive_limits import rotate_point
@@ -13,6 +13,8 @@ PAWN_DIAMETER_MM = 26.0
 PAWN_RADIUS_MM = PAWN_DIAMETER_MM / 2
 PAWN_VIEW_HEAD_ANGLE_RAD = radians(-12)
 MAX_FRAME_AGE_SECONDS = 1.0
+MAX_PAWN_DEPTH_MM = 350.0   # 遠距離は単眼推定の誤差が大きいため除外する
+SAME_FRAME_MERGE_MM = 55.0  # 同一フレーム内の重複ボックスを1点にまとめる
 
 # QVGAでの焦点距離と光学中心。機体の校正値を取得できる場合はそちらを使う。
 DEFAULT_INTRINSICS = (288.0, 288.0, 160.0, 120.0)
@@ -60,16 +62,38 @@ class PawnCamera:
     def publish(self, received_at, pose, boxes, image_size, intrinsics):
         if pose is None:
             return
-        positions = []
+        raw_positions = []
         for box in boxes:
             offset = _pawn_offset(box, image_size, intrinsics, pose.head_angle_rad)
             if offset is not None:
                 x, y = rotate_point(offset, pose.heading_deg)
-                positions.append((pose.position[0] + x, pose.position[1] + y))
+                raw_positions.append((pose.position[0] + x, pose.position[1] + y))
 
+        positions = _cluster_positions(raw_positions, SAME_FRAME_MERGE_MM)
         with self._lock:
             if self._enabled:
-                self._frames.append(PawnFrame(received_at, pose.pose_frame, tuple(positions)))
+                self._frames.append(PawnFrame(received_at, pose.pose_frame, positions))
+
+
+def _cluster_positions(points, merge_distance_mm):
+    """近接した重複検知点を平均化して1点にまとめる。"""
+    clusters = []
+    for point in points:
+        matched = None
+        for cluster in clusters:
+            cx = sum(p[0] for p in cluster) / len(cluster)
+            cy = sum(p[1] for p in cluster) / len(cluster)
+            if dist(point, (cx, cy)) <= merge_distance_mm:
+                matched = cluster
+                break
+        if matched is not None:
+            matched.append(point)
+        else:
+            clusters.append([point])
+    return tuple(
+        (sum(p[0] for p in c) / len(c), sum(p[1] for p in c) / len(c))
+        for c in clusters
+    )
 
 
 def capture_camera_pose(robot):
@@ -115,7 +139,7 @@ def _pawn_offset(box, image_size, intrinsics, head_angle):
     if not depths:
         return None
     depth = sum(depths) / len(depths)
-    if depth <= 0:
+    if depth <= 0 or depth > MAX_PAWN_DEPTH_MM:
         return None
 
     # 見切れている場合は既知の幅から駒の中心を補う。
