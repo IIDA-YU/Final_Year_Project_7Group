@@ -184,20 +184,21 @@ def turn_in_place(
     speed *= direction
     robot.drive_wheels(-speed, speed)
 
-    while True:
-        state = read()
-        if state.cliff_detected:
-            raise RuntimeError("旋回中に段差を検知しました。")
+    try:
+        while True:
+            state = read()
+            if state.cliff_detected:
+                raise RuntimeError("旋回中に段差を検知しました。")
 
-        change = angle_difference(state.heading_deg, previous_heading)
-        turned += direction * change
-        previous_heading = state.heading_deg
-        if turned >= angle - tolerance:
-            break
-        if turned < -15.0 or monotonic() >= deadline:
-            raise RuntimeError("指定した方向・角度へ旋回できませんでした。")
-
-    robot.stop_all_motors()
+            change = angle_difference(state.heading_deg, previous_heading)
+            turned += direction * change
+            previous_heading = state.heading_deg
+            if turned >= angle - tolerance:
+                break
+            if turned < -15.0 or monotonic() >= deadline:
+                raise RuntimeError("指定した方向・角度へ旋回できませんでした。")
+    finally:
+        robot.drive_wheels(0.0, 0.0)
     return wait_for_braking(read, require_clear=True)
 
 

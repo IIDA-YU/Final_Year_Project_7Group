@@ -6,6 +6,8 @@ from time import monotonic
 import cv2
 import numpy as np
 
+from algorithm.mapping.drive_map import POWER_CUBE_SIDE_MM
+
 
 WINDOW_NAME = "Cozmo Map"
 WIDTH, HEIGHT = 420, 550
@@ -144,11 +146,18 @@ def _render_map(trail, edges, pose, paused, bounds, cube_points, pending_cube, s
     plot = image[PLOT_TOP:PLOT_BOTTOM + 1]
     for name, ((left, top, right, bottom), color) in CUBE_BUTTONS.items():
         if name in cube_points:
-            x, y = to_pixel(cube_points[name])
-            if 0 <= x < WIDTH and PLOT_TOP <= y <= PLOT_BOTTOM:
-                marker_y = y - PLOT_TOP
-                cv2.circle(plot, (x, marker_y), 10, color, cv2.FILLED, cv2.LINE_AA)
-                _text(plot, name[0], (x - 4, marker_y + 5), BACKGROUND)
+            x, y = cube_points[name]
+            half_side = POWER_CUBE_SIDE_MM / 2
+            left_px, top_px = to_pixel((x - half_side, y + half_side))
+            right_px, bottom_px = to_pixel((x + half_side, y - half_side))
+            corner = (left_px, top_px - PLOT_TOP)
+            opposite = (right_px, bottom_px - PLOT_TOP)
+            cv2.rectangle(plot, corner, opposite, color, cv2.FILLED)
+            if right_px - left_px >= 14:
+                center_x, center_y = to_pixel((x, y))
+                cv2.rectangle(plot, (corner[0] + 2, corner[1] + 2),
+                              (opposite[0] - 2, opposite[1] - 2), BACKGROUND, 1)
+                _text(plot, name[0], (center_x - 4, center_y - PLOT_TOP + 5), BACKGROUND, 0.42)
 
         active = name == pending_cube
         cv2.rectangle(image, (left, top), (right, bottom), color, cv2.FILLED if active else 1)

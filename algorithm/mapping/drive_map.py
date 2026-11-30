@@ -17,6 +17,9 @@ from data.roaming_map_files import (
 )
 
 
+POWER_CUBE_SIDE_MM = 44.0
+
+
 @dataclass(frozen=True)
 class CubeFrame:
     received_at: float
@@ -51,18 +54,20 @@ class DriveMap:
         self._pose = None
         self._paused = False
         self._cube_points = {}
-        self._start_claimed = False
+        self._route_claimed = False
         self._camera_on = False
         self._cube_frame = None
-        self._status = "Select Start cube and turn camera ON"
+        self._status = "Set Start and Goal cubes, then turn camera ON"
 
     def set_cube_point(self, name, point):
         with self._lock:
-            if name == "Start":
-                if self._start_claimed:
-                    return "Start cube is locked for this run"
-                if min(self.table.clearances(point)) <= 0:
-                    return "Select a point inside the table"
+            if self._route_claimed:
+                return f"{name} cube is locked for this run"
+            clearance = min(self.table.clearances(point))
+            if clearance <= 0:
+                return "Select a point inside the table"
+            if name == "Goal" and clearance <= POWER_CUBE_SIDE_MM / 2 ** 0.5:
+                return "Select a Goal farther from the table edge"
             self._cube_points[name] = point
             return None
 
@@ -88,11 +93,11 @@ class DriveMap:
         with self._lock:
             return self._camera_on, self._cube_frame
 
-    def claim_start(self):
+    def claim_route(self):
         with self._lock:
-            if self._camera_on and self._cube_frame is not None and "Start" in self._cube_points:
-                self._start_claimed = True
-                return self._cube_points["Start"]
+            if self._camera_on and self._cube_frame is not None and {"Start", "Goal"} <= self._cube_points.keys():
+                self._route_claimed = True
+                return self._cube_points["Start"], self._cube_points["Goal"]
             return None
 
     def correct_start(self, point):
