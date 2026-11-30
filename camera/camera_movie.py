@@ -10,7 +10,7 @@ import numpy as np
 import pycozmo
 from PIL import Image, ImageDraw
 
-from algorithm.mapping.drive_map import DriveMap
+from algorithm.mapping.drive_map import CubeFrame, DriveMap
 from algorithm.mapping.map_view import MapWindow
 from algorithm.mapping.roaming_map import RoamingMap
 from camera.camera_adjustment import CameraAdjustment, KEY_HELP, prepare_color_frame
@@ -55,7 +55,9 @@ def show_camera(
         images = deque(maxlen=1)
 
         def receive_image(client, image):
-            images.append((time.monotonic(), image.copy()))
+            # 画像受信時のヘッドと機体の角度を、検知処理後も使えるように記録する。
+            angles = (client.head_angle.radians, client.pose_pitch.radians) if cube_map is not None else None
+            images.append((time.monotonic(), image.copy(), angles))
 
         event = pycozmo.event.EvtNewRawCameraImage
         handler = robot.add_handler(event, receive_image)
@@ -121,7 +123,7 @@ def show_camera(
         while True:
             now = time.monotonic()
             if camera_on:
-                received_at, image = images[-1] if images else (started_at, None)
+                received_at, image, angles = images[-1] if images else (started_at, None, None)
                 if now - received_at > IMAGE_TIMEOUT:
                     raise RuntimeError(
                         "カメラ画像を受信できません。"
@@ -138,7 +140,10 @@ def show_camera(
                     cube_boxes = [] if cube_map is not None else None
                     detected_frame = detector.detect_and_draw(frame, cube_boxes=cube_boxes)
                     if cube_map is not None:
-                        cube_map.record_cube_frame(received_at, frame.size, tuple(cube_boxes))
+                        pitch_rad, body_pitch_rad = angles
+                        cube_map.record_cube_frame(
+                            CubeFrame(received_at, frame.size, tuple(cube_boxes), pitch_rad, body_pitch_rad, image)
+                        )
                     processed_at = received_at
 
             if camera_on or now >= next_off_refresh:

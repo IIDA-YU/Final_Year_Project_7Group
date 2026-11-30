@@ -1,7 +1,10 @@
 """実走行用に学習マップを読み込み、画面に表示する走行軌跡を記録する。"""
 
+from dataclasses import dataclass
 from math import atan2, degrees, dist, radians
 from threading import Lock
+
+from PIL.Image import Image
 
 from algorithm.mapping.drive_limits import TableArea, heading_vector
 from algorithm.mapping.table_bounds import TableBounds
@@ -12,6 +15,16 @@ from data.roaming_map_files import (
     parse_map,
     read_map_json,
 )
+
+
+@dataclass(frozen=True)
+class CubeFrame:
+    received_at: float
+    size: tuple[int, int]
+    boxes: tuple[tuple[float, float, float, float], ...]
+    pitch_rad: float
+    body_pitch_rad: float
+    image: Image
 
 
 class DriveMap:
@@ -66,10 +79,10 @@ class DriveMap:
             self._camera_on = enabled
             self._cube_frame = None
 
-    def record_cube_frame(self, received_at, size, boxes):
+    def record_cube_frame(self, frame):
         with self._lock:
             if self._camera_on:
-                self._cube_frame = (received_at, size, boxes)
+                self._cube_frame = frame
 
     def cube_frame(self):
         with self._lock:

@@ -1,6 +1,8 @@
 """実行モードと学習マップを選び、Cozmoに接続する。"""
 
 from functools import partial
+from math import degrees, radians
+from time import monotonic, sleep
 
 from algorithm.mapping.drive_map import DriveMap
 from data.roaming_map_files import MAP_DIRECTORY, list_records
@@ -83,7 +85,7 @@ def _choose_number(prompt, largest):
 
 
 def _start_mode(robot, drive_map):
-    from algorithm.mapped_driving import drive_on_map
+    from algorithm.mapped_driving import CUBE_CAMERA_PITCH_RAD, drive_on_map
     from algorithm.mapping.table_measurement import MeasurementMap, measure_table
     from camera.camera_movie import show_camera
     from telecommunication.config import TELECOM_CONFIG
@@ -92,6 +94,17 @@ def _start_mode(robot, drive_map):
         map_data = MeasurementMap()
         drive = partial(measure_table, map_data=map_data)
     else:
+        read_calibration = getattr(robot, "read_camera_calibration", None)
+        if read_calibration is not None:
+            read_calibration(timeout=2.0)
+        robot.set_head_angle(CUBE_CAMERA_PITCH_RAD)
+        deadline = monotonic() + 2.0
+        while abs(robot.head_angle.radians - CUBE_CAMERA_PITCH_RAD) > radians(1.0):
+            if monotonic() >= deadline:
+                angle = degrees(robot.head_angle.radians)
+                print(f"カメラが目標角度に届いていないため、現在の角度（{angle:.1f}°）で試験を続けます。")
+                break
+            sleep(0.05)
         map_data = drive_map
         drive = partial(drive_on_map, drive_map=drive_map)
     show_camera(
