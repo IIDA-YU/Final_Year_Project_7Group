@@ -19,11 +19,13 @@ from algorithm.table_roaming import (
 
 
 FORWARD_SPEED_MMPS = 20.0
+PROGRESS_CHECK_SECONDS = 1.0
+MIN_PROGRESS_MM = 3.0
 MIN_SENSOR_CLEARANCE_MM = 30.0
 STOP_MARGIN_MM = 10.0
 TURN_MARGIN_MM = 15.0
 FORWARD_LOOKAHEAD_MM = FORWARD_SPEED_MMPS * 1.0
-START_SEARCH_RADIUS_MM = 130.0
+START_SEARCH_RADIUS_MM = 150.0
 START_STANDOFF_MM = 75.0
 CUBE_STANDOFF_MM = 95.0
 MAX_STEP_MM = 25.0
@@ -43,6 +45,10 @@ FRONT_DETOUR_MM = 120.0
 CUBE_CAMERA_PITCH_RAD = radians(-10.0)
 FOCAL_LENGTH_PX = 235.0
 CAMERA_FORWARD_MM = 20.0
+
+# 画面上でキューブが近すぎる・見切れている判定の基準
+CLOSE_CUBE_HEIGHT_RATIO = 0.28
+CLOSE_CUBE_EDGE_MARGIN_PX = 8
 
 # 距離は機体原点からキューブ中心まで。近すぎてマーカーが隠れる前に再確認する。
 PICKUP_RECHECK_MM = 68.0
@@ -74,6 +80,63 @@ GOAL_ADJUSTMENT_MM = 8.0
 PUT_DOWN_BACKOFF_MM = 30.0
 
 
+class _VisionPause(Exception):
+    """フェロモン走行（モード3）でポーン確認のため一時停止する例外。"""
+
+    def __init__(self, state):
+        self.state = state
+
+
+def _wait_for_vision(
+    robot,
+    read,
+    state,
+    vision_ready,
+    on_vision_stop=None,
+    *,
+    keep_lift=False,
+):
+    """視覚フレームの到着・ポーン確認完了まで車輪を止めて待つ。"""
+    if not vision_ready():
+        if keep_lift:
+            robot.drive_wheels(0.0, 0.0)
+        else:
+            robot.stop_all_motors()
+        if on_vision_stop is not None:
+            on_vision_stop()
+        while not vision_ready():
+            state = read()
+            if on_vision_stop is not None:
+                on_vision_stop()
+    return state
+
+
+def cube_box_proximity(frame):
+    """
+    最新フレームに正面の近接・見切れキューブが映っているかを返す。
+    戻り値: (close_ahead: bool, clipped_bottom: bool)
+    """
+    if frame is None or not frame.boxes:
+        return False, False
+    width, height = frame.size
+    close_ahead = False
+    clipped_bottom = False
+    for x1, y1, x2, y2 in frame.boxes:
+        box_h = y2 - y1
+        if box_h < height / 20.0:
+            continue
+        cx = (x1 + x2) / 2.0
+        in_front_band = 0.15 * width <= cx <= 0.85 * width
+        if not in_front_band:
+            continue
+        if y2 >= height - CLOSE_CUBE_EDGE_MARGIN_PX:
+            clipped_bottom = True
+            close_ahead = True
+        elif box_h >= height * CLOSE_CUBE_HEIGHT_RATIO:
+            close_ahead = True
+    return close_ahead, clipped_bottom
+
+
 @dataclass(frozen=True)
 class CubeFace:
     cube_type: object
@@ -99,6 +162,139 @@ def drive_on_map(robot, drive_map):
             drive_map.pause()
 
     return drive_in_background(robot, drive)
+
+
+def acquire_and_pickup_cube(
+    robot,
+    read_aligned,
+    drive_map,
+    inset,
+    target,
+    *,
+    raise_on_not_found=False,
+):
+    """
+    Start付近でPower Cubeを探索・接近し、側面マーカーで正面合わせをして持ち上げる。
+    戻り値: (最新state, 持ち上げ高さmm または None, 実測キューブ座標 または None)
+    """
+    table = drive_map.table
+    robot.set_head_angle(CUBE_CAMERA_PITCH_RAD)
+    head_deadline = monotonic() + 1.2
+    state = read_aligned()
+    while monotonic() < head_deadline:
+        state = read_aligned()
+        if abs(robot.head_angle.radians - CUBE_CAMERA_PITCH_RAD) <= radians(2.0):
+            break
+
+    if min(table.clearances(target)) <= inset + FORWARD_LOOKAHEAD_MM:
+        print("Startは机の縁に近いため、内側の走行可能な範囲から探します。")
+
+    drive_map.set_status("Heading toward Start")
+    state = _turn_toward(
+        robot, read_aligned, state, table, inset, _bearing(state.position, target)
+    )
+    scan_heading = state.heading_deg
+    scan_step = 0
+    previous_cube = None
+    clipped_backoffs = 0
+
+    while True:
+        state, cube, latest_frame = _observe_cube(
+            read_aligned, drive_map, target, previous_cube
+        )
+        if cube is not None:
+            if previous_cube is None:
+                drive_map.set_status("Approaching Start cube")
+            previous_cube = cube
+            gap = dist(state.position, cube) - CUBE_STANDOFF_MM
+            if gap <= MIN_STEP_MM:
+                drive_map.correct_start(cube)
+                print(
+                    f"Startキューブの位置を更新しました。X={cube[0]:.1f} mm, Y={cube[1]:.1f} mm"
+                )
+                carry_height = _pick_up_cube(
+                    robot, read_aligned, drive_map, inset, cube
+                )
+                return read_aligned(), carry_height, cube
+            heading = _bearing(state.position, cube)
+            if abs(angle_difference(heading, state.heading_deg)) > 7.0:
+                state = _turn_toward(robot, read_aligned, state, table, inset, heading)
+                continue
+        else:
+            # 近すぎて画面下端に見切れている場合は、突撃せず少し後退して全体を入れる。
+            close_ahead, clipped_bottom = cube_box_proximity(latest_frame)
+            if (close_ahead or clipped_bottom) and clipped_backoffs < 2:
+                back_clear = table.approaching_edge(
+                    state.position, state.heading_deg + 180.0, inset_mm=inset
+                ).travel_mm
+                backoff = min(55.0, max(0.0, back_clear - STOP_MARGIN_MM))
+                if backoff >= 15.0:
+                    clipped_backoffs += 1
+                    drive_map.set_status("Backing up to view cube cleanly")
+                    state = _advance_step(
+                        robot, read_aligned, state, backoff, speed=-FORWARD_SPEED_MMPS
+                    )
+                    continue
+                if raise_on_not_found:
+                    raise RuntimeError("キューブが近すぎて後退できないため停止しました。")
+                print("⚠️ キューブが近すぎて後退できないため持ち上げをスキップします。")
+                return state, None, None
+
+            if previous_cube is not None:
+                if raise_on_not_found:
+                    raise RuntimeError("接近中にStartキューブを見失いました。")
+                print("⚠️ 接近中にStartキューブを見失いました。")
+                return state, None, None
+            gap = (
+                dist(state.position, target) - START_STANDOFF_MM
+                if not scan_step
+                else 0.0
+            )
+
+        clearance = table.approaching_edge(
+            state.position, state.heading_deg, inset_mm=inset
+        )
+        distance = min(gap, MAX_STEP_MM, clearance.travel_mm - FORWARD_LOOKAHEAD_MM)
+        if distance >= MIN_STEP_MM:
+            state = _advance_step(robot, read_aligned, state, distance)
+        elif cube is not None:
+            drive_map.correct_start(cube)
+            print("机の縁の手前で停止し、Startキューブの位置を更新しました。")
+            return state, None, cube
+        elif scan_step < 7:
+            drive_map.set_status("Searching near Start")
+            scan_step += 1
+            state = _turn_toward(
+                robot,
+                read_aligned,
+                state,
+                table,
+                inset,
+                scan_heading + 45.0 * scan_step,
+            )
+        else:
+            if raise_on_not_found:
+                raise RuntimeError("Start付近にキューブを検知できませんでした。")
+            print("⚠️ Start付近にキューブを検知できませんでした。")
+            return state, None, None
+
+
+def deliver_cube_at_goal(robot, read, drive_map, inset, goal, carry_height):
+    """現在地からGoal座標へキューブを精密設置して後退する。"""
+    return _deliver_cube(robot, read, drive_map, inset, goal, carry_height)
+
+
+def drop_cube_in_place(robot, read, drive_map, inset):
+    """運搬を中断する際、その場で安全にキューブを下ろして可能なら後退する。"""
+    drive_map.set_status("Setting cube down safely")
+    robot.drive_wheels(0.0, 0.0)
+    robot.set_lift_height(MIN_LIFT_HEIGHT.mm)
+    state = _wait_for_lift(robot, read, MIN_LIFT_HEIGHT.mm)
+    if _has_put_down_room(drive_map.table, inset, state.position, state.heading_deg):
+        state = _advance_step(
+            robot, read, state, PUT_DOWN_BACKOFF_MM, speed=-FORWARD_SPEED_MMPS
+        )
+    return state
 
 
 def _navigate(robot, read, drive_map):
@@ -144,54 +340,12 @@ def _navigate(robot, read, drive_map):
 
     target, goal = route
     deadline = monotonic() + RUN_TIMEOUT_SECONDS
-    if min(table.clearances(target)) <= inset + FORWARD_LOOKAHEAD_MM:
-        print("Startは机の縁に近いため、内側の走行可能な範囲から探します。")
-
-    drive_map.set_status("Heading toward Start")
-    state = _turn_toward(robot, read_aligned, state, table, inset, _bearing(state.position, target))
-    scan_heading = state.heading_deg
-    scan_step = 0
-    previous_cube = None
-    while True:
-        state, cube = _observe_cube(read_aligned, drive_map, target, previous_cube)
-        if cube is not None:
-            if previous_cube is None:
-                drive_map.set_status("Approaching Start cube")
-            previous_cube = cube
-            gap = dist(state.position, cube) - CUBE_STANDOFF_MM
-            if gap <= MIN_STEP_MM:
-                drive_map.correct_start(cube)
-                print(f"Startキューブの位置を更新しました。X={cube[0]:.1f} mm, Y={cube[1]:.1f} mm")
-                carry_height = _pick_up_cube(robot, read_aligned, drive_map, inset, cube)
-                if carry_height is not None:
-                    deadline = monotonic() + RUN_TIMEOUT_SECONDS
-                    _deliver_cube(robot, read_aligned, drive_map, inset, goal, carry_height)
-                return
-            heading = _bearing(state.position, cube)
-            if abs(angle_difference(heading, state.heading_deg)) > 7.0:
-                state = _turn_toward(robot, read_aligned, state, table, inset, heading)
-                continue
-        elif previous_cube is not None:
-            raise RuntimeError("接近中にStartキューブを見失いました。")
-        else:
-            gap = dist(state.position, target) - START_STANDOFF_MM if not scan_step else 0.0
-
-        clearance = table.approaching_edge(state.position, state.heading_deg, inset_mm=inset)
-        distance = min(gap, MAX_STEP_MM, clearance.travel_mm - FORWARD_LOOKAHEAD_MM)
-        if distance >= MIN_STEP_MM:
-            state = _advance_step(robot, read_aligned, state, distance)
-        elif cube is not None:
-            drive_map.correct_start(cube)
-            print("机の縁の手前で停止し、Startキューブの位置を更新しました。")
-            return
-        elif scan_step < 7:
-            drive_map.set_status("Searching near Start")
-            scan_step += 1
-            state = _turn_toward(
-                robot, read_aligned, state, table, inset, scan_heading + 45.0 * scan_step,
-            )
-        else:
-            raise RuntimeError("Start付近にキューブを検知できませんでした。")
+    _, carry_height, _ = acquire_and_pickup_cube(
+        robot, read_aligned, drive_map, inset, target, raise_on_not_found=True
+    )
+    if carry_height is not None:
+        deadline = monotonic() + RUN_TIMEOUT_SECONDS
+        _deliver_cube(robot, read_aligned, drive_map, inset, goal, carry_height)
 
 
 def _require_turn_room(table, state, inset):
@@ -238,10 +392,14 @@ def _observe_cube(read, drive_map, target, previous_cube):
                 point for point in _cube_positions(state, *frame.size, frame.boxes, frame.pitch_rad)
                 if dist(point, target) <= START_SEARCH_RADIUS_MM
                 and min(drive_map.table.clearances(point)) > 0
-                and (previous_cube is None or dist(point, previous_cube) <= 50.0)
+                and (previous_cube is None or dist(point, previous_cube) <= 60.0)
             )
             reference = previous_cube if previous_cube is not None else target
-            return state, min(candidates, key=lambda point: dist(point, reference), default=None)
+            return (
+                state,
+                min(candidates, key=lambda point: dist(point, reference), default=None),
+                frame,
+            )
         if now - stopped_at >= OBSERVATION_TIMEOUT_SECONDS:
             raise RuntimeError("キューブ検知用の新しい映像を受信できません。")
 
@@ -254,7 +412,7 @@ def _pick_up_cube(robot, read, drive_map, inset, cube):
             raise
         drive_map.set_status("Cube reached. Marker module unavailable")
         print("正面移動には純正マーカー検出対応のPyCozmoが必要です。READMEを確認してください。")
-        return
+        return None
 
     marker_calibration = getattr(robot, "camera_calibration", None)
 
@@ -465,9 +623,10 @@ def _deliver_cube(robot, read, drive_map, inset, goal, carry_height):
     drive_map.set_status("Setting cube down at Goal")
     robot.set_lift_height(MIN_LIFT_HEIGHT.mm)
     state = _wait_for_lift(robot, read, MIN_LIFT_HEIGHT.mm)
-    _advance_step(robot, read, state, PUT_DOWN_BACKOFF_MM, speed=-FORWARD_SPEED_MMPS)
+    state = _advance_step(robot, read, state, PUT_DOWN_BACKOFF_MM, speed=-FORWARD_SPEED_MMPS)
     drive_map.set_status("Cube delivered to Goal")
     print("Goalの位置でリフトを下ろし、後退しました。")
+    return state
 
 
 def _delivery_route(table, inset, state, goal):

@@ -1,4 +1,4 @@
-"""実走行用に学習マップを読み込み、画面に表示する走行軌跡を記録する。"""
+"""実走行用に学習マップを読み込み、画面に表示する走行軌跡・ポーン・キューブを記録する。"""
 
 from dataclasses import dataclass
 from math import atan2, degrees, dist, radians
@@ -18,6 +18,8 @@ from data.roaming_map_files import (
 
 
 POWER_CUBE_SIDE_MM = 44.0
+# 同じポーンを別角度・別時刻で検知したときの誤差を吸収する統合半径
+PAWN_MERGE_DISTANCE_MM = 75.0
 
 
 @dataclass(frozen=True)
@@ -51,13 +53,15 @@ class DriveMap:
         self._lock = Lock()
         self._edges = saved.edges
         self._trail = []
+        self._pawns = []
+        self._pawn_counts = []
         self._pose = None
         self._paused = False
         self._cube_points = {}
         self._route_claimed = False
         self._camera_on = False
         self._cube_frame = None
-        self._status = "Set Start and Goal cubes, then turn camera ON"
+        self._status = "Set Goal on map, then turn camera ON"
 
     def set_cube_point(self, name, point):
         with self._lock:
@@ -68,8 +72,29 @@ class DriveMap:
                 return "Select a point inside the table"
             if name == "Goal" and clearance <= POWER_CUBE_SIDE_MM / 2 ** 0.5:
                 return "Select a Goal farther from the table edge"
-            self._cube_points[name] = point
+            self._cube_points[name] = (float(point[0]), float(point[1]))
             return None
+
+    def set_detected_cube(self, point):
+        """自律探索で見つけたキューブ位置をマップ表示用に記録する。"""
+        with self._lock:
+            self._cube_points["Start"] = (float(point[0]), float(point[1]))
+
+    def clear_cube_point(self, name):
+        with self._lock:
+            self._cube_points.pop(name, None)
+
+    def get_cube_points(self):
+        with self._lock:
+            return self._cube_points.copy()
+
+    def lock_route(self):
+        with self._lock:
+            self._route_claimed = True
+
+    def unlock_route(self):
+        with self._lock:
+            self._route_claimed = False
 
     def cube_display(self):
         with self._lock:
@@ -123,6 +148,35 @@ class DriveMap:
             self._pose = (*position, radians(heading))
             if not self._trail or dist(position, self._trail[-1]) >= TRAIL_INTERVAL_MM:
                 self._trail.append(position)
+
+    def record_pawns(self, positions):
+        """確定した駒の位置を記録する（75mm以内は同一駒として平均統合）。"""
+        with self._lock:
+            for point in positions:
+                px, py = float(point[0]), float(point[1])
+                nearest_idx = None
+                nearest_d = PAWN_MERGE_DISTANCE_MM
+                for idx, known in enumerate(self._pawns):
+                    d = dist((px, py), known)
+                    if d <= nearest_d:
+                        nearest_d = d
+                        nearest_idx = idx
+
+                if nearest_idx is not None:
+                    count = min(self._pawn_counts[nearest_idx] + 1, 6)
+                    kx, ky = self._pawns[nearest_idx]
+                    self._pawns[nearest_idx] = (
+                        kx + (px - kx) / count,
+                        ky + (py - ky) / count,
+                    )
+                    self._pawn_counts[nearest_idx] = count
+                else:
+                    self._pawns.append((px, py))
+                    self._pawn_counts.append(1)
+
+    def pawn_positions(self):
+        with self._lock:
+            return tuple(self._pawns)
 
     def pause(self):
         with self._lock:

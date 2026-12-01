@@ -1,4 +1,4 @@
-"""相互通信サーバー・ArUco検知・定期座標送信のライフサイクルをまとめて管理する。"""
+"""相互通信サーバー・ArUco検知・フェロモン共有のライフサイクルをまとめて管理する。"""
 
 import threading
 import time
@@ -12,44 +12,78 @@ from telecommunication.pc_communication import CoordCommunication
 class EncounterCommSession:
     """with ブロックの間だけ相互通信関連モジュールを起動し、終了時にすべて停止する。"""
 
-    def __init__(self, robot, config=None, map_data=None, *, track_camera=True):
+    def __init__(
+        self,
+        robot,
+        config=None,
+        map_data=None,
+        *,
+        track_camera=True,
+        pheromone_field=None,
+    ):
         self.robot = robot
         self.config = config if config is not None else TELECOM_CONFIG
         self.map_data = map_data
         self.track_camera = track_camera
+        self.pheromone_field = pheromone_field
         self.comm = None
         self.aruco_tracker = None
         self.coord_sender = None
 
     def get_my_pose(self):
-        """RoamingMap が有効ならマップ相対座標、無ければ機体の生座標を返す。"""
+        """マップ座標と、有効な場合はフェロモン（最短経路）・ポーン情報を返す。"""
+        x, y = 0.0, 0.0
         if self.map_data is not None:
             try:
                 _, _, pose, _ = self.map_data.snapshot()
                 if pose is not None:
-                    return {
-                        "id": self.config.robot_id,
-                        "x": float(pose[0]),
-                        "y": float(pose[1]),
-                    }
+                    x, y = float(pose[0]), float(pose[1])
             except Exception:
                 pass
+        elif getattr(self.robot, "pose", None) is not None:
+            x = float(self.robot.pose.position.x)
+            y = float(self.robot.pose.position.y)
 
-        if getattr(self.robot, "pose", None) is not None:
-            return {
-                "id": self.config.robot_id,
-                "x": float(self.robot.pose.position.x),
-                "y": float(self.robot.pose.position.y),
-            }
-        return {"id": self.config.robot_id, "x": 0.0, "y": 0.0}
+        extra = {}
+        if self.pheromone_field is not None:
+            pawns = ()
+            if self.map_data is not None and hasattr(self.map_data, "pawn_positions"):
+                pawns = self.map_data.pawn_positions()
+            extra = self.pheromone_field.export_packet_data(pawns=pawns)
+
+        return {
+            "id": self.config.robot_id,
+            "x": x,
+            "y": y,
+            "extra": extra,
+        }
+
+    def _on_receive_peer_info(self, peer_id, msg):
+        """相手から受け取ったフェロモン（最短経路）と障害物ポーンを統合する。"""
+        if self.pheromone_field is None:
+            return
+        extra = msg.get("extra")
+        if not isinstance(extra, dict):
+            return
+        _, peer_pawns = self.pheromone_field.merge_packet_data(
+            extra, sender_id=peer_id
+        )
+
+        # DriveMap.record_pawns 側で75mm以内の重複は自動統合される
+        if (
+            peer_pawns
+            and self.map_data is not None
+            and hasattr(self.map_data, "record_pawns")
+        ):
+            self.map_data.record_pawns(peer_pawns)
 
     def __enter__(self):
-        # 1. すれ違い双方向通信サーバー（Bluetooth & TCP）を起動
         self.comm = CoordCommunication(
             port=self.config.listen_port,
             bt_channel=self.config.bt_channel,
             robot_id=self.config.robot_id,
             get_local_info_cb=self.get_my_pose,
+            on_receive_info_cb=self._on_receive_peer_info,
         )
         CoordCommunication.register_robot_context(cli=self.robot)
         threading.Thread(
@@ -59,11 +93,9 @@ class EncounterCommSession:
         ).start()
         time.sleep(0.3)
 
-        # 2. ArUcoマーカーによるすれ違い自動通信を起動
         if self.track_camera:
             self.start_tracking()
 
-        # 3. 定期送信先が指定されている場合のみ CoordinateSender を起動
         if self.config.periodic_target_addr:
             self.coord_sender = CoordinateSender(
                 cli=self.robot,

@@ -9,22 +9,24 @@ from algorithm.mapping.measurement_geometry import angle_error, position_on_axis
 
 # 添付の計測プログラムと同じ暫定値。実機の校正値が分かったら変更する。
 SENSOR_FORWARD_MM = 17.5
-APPROACH_SPEED = 40.0
-TRAVEL_SPEED = 65.0
+APPROACH_SPEED = 30.0
+TRAVEL_SPEED = 45.0
+TRAVEL_SLOW_SPEED = 22.0
+TRAVEL_SLOW_ZONE_MM = 25.0
 COMMAND_INTERVAL_SECONDS = 0.06
 HEADING_GAIN = 1.2
 MAX_HEADING_ERROR_DEG = 18.0
 MAX_SCAN_MM = 950.0
-MAX_SCAN_SECONDS = 55.0
-MAX_SCAN_CROSS_MM = 22.0
+MAX_SCAN_SECONDS = 65.0
+MAX_SCAN_CROSS_MM = 25.0
 MAX_DETECTION_HEADING_ERROR_DEG = 6.0
 MAX_BRACKET_MM = 15.0
 MAX_BRACKET_SECONDS = 0.35
 
-TURN_SPEED = 30.0
+TURN_SPEED = 22.0
 TURN_SLOW_SPEED = 10.0
 TURN_LEAD_SECONDS = 0.04
-TURN_FINAL_TOLERANCE_DEG = 0.5
+TURN_FINAL_TOLERANCE_DEG = 1.5
 TURN_RETRY_BACKOFF_DEG = 5.0
 MAX_RETRY_BRAKING_DRIFT_DEG = 2.0
 TURN_TIMEOUT_SECONDS = 60.0
@@ -72,36 +74,47 @@ class MeasurementMotion:
         self._require_heading(start, heading, 6.0 if reverse else 3.0)
         cliff_cleared = not start.cliff_detected
         distance = abs(distance)
-        max_cross = 25.0 if reverse else 32.0
-        overrun = 9.0 if reverse else 25.0
+        max_cross = 35.0 if reverse else 42.0
+        overrun = 25.0 if reverse else 35.0
         max_bias = 3.0 if reverse else 9.0
         lookahead = 130.0 if reverse else TRAVEL_SPEED / 0.22
-        deadline = monotonic() + max(7.0, 4.0 + 2.5 * distance / TRAVEL_SPEED)
+        deadline = monotonic() + max(8.0, 5.0 + 3.0 * distance / TRAVEL_SPEED)
 
         try:
             while True:
                 along, cross = position_on_axis(state.position, start.position, heading)
                 progress = direction * along
                 if abs(cross) > max_cross or not -10.0 <= progress <= distance + overrun:
-                    raise RuntimeError("移動中の横ずれ、または移動距離が許容範囲を超えました。")
+                    raise RuntimeError(
+                        "移動中の横ずれ、または移動距離が許容範囲を超えました。"
+                        f" (進み={progress:.1f}/{distance:.1f}mm, 横ずれ={cross:+.1f}mm)"
+                    )
                 if not state.cliff_detected:
                     cliff_cleared = True
                 elif cliff_cleared or progress > 60.0:
                     raise RuntimeError("移動中に段差を検知しました。")
-                if distance - progress <= position_tolerance:
+                remaining = distance - progress
+                if remaining <= position_tolerance:
                     break
                 if monotonic() >= deadline:
                     raise RuntimeError("指定した距離の移動が時間切れになりました。")
+
+                # 目標手前で減速してブレーキ時の行き過ぎを抑える。
+                speed = TRAVEL_SLOW_SPEED if remaining <= TRAVEL_SLOW_ZONE_MM else TRAVEL_SPEED
                 bias = _clamp(degrees(atan2(-direction * cross, lookahead)), max_bias)
-                self._steer(state, heading + bias, direction * TRAVEL_SPEED)
+                self._steer(state, heading + bias, direction * speed)
                 state = self.read()
         finally:
             self._stop()
 
         state = self._settle(0.18)
         along, cross = position_on_axis(state.position, start.position, heading)
-        if direction * along > distance + overrun or abs(cross) > max_cross:
-            raise RuntimeError("停止後の位置が移動の許容範囲を超えています。")
+        final_progress = direction * along
+        if final_progress > distance + overrun or abs(cross) > max_cross:
+            raise RuntimeError(
+                "停止後の位置が移動の許容範囲を超えています。"
+                f" (行き過ぎ={final_progress - distance:+.1f}mm, 横ずれ={cross:+.1f}mm)"
+            )
         return state
 
     def rotate_to(self, target):
@@ -118,13 +131,10 @@ class MeasurementMotion:
                          TURN_SLOW_SPEED, 18.0, 1.2, initial_direction)
         retry_stop_heading = None
         while monotonic() < deadline:
-            state = self._settle(0.50)
+            state = self._settle(0.35)
             error = angle_error(target, state.heading_deg)
             if abs(error) <= TURN_FINAL_TOLERANCE_DEG:
-                state = self._settle(0.35)
-                error = angle_error(target, state.heading_deg)
-                if abs(error) <= TURN_FINAL_TOLERANCE_DEG:
-                    return
+                return
 
             side = -1 if error > 0 else 1
             away = state.heading_deg + side * TURN_RETRY_BACKOFF_DEG

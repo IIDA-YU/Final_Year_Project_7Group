@@ -1,4 +1,4 @@
-"""走行マップをOpenCVのウィンドウに描画する。"""
+"""走行マップ（マッピング・キューブ運搬・自律探索フェロモン統合）をOpenCVウィンドウに描画する。"""
 
 from math import cos, sin
 from time import monotonic
@@ -10,7 +10,10 @@ from algorithm.mapping.drive_map import POWER_CUBE_SIDE_MM
 
 
 WINDOW_NAME = "Cozmo Map"
-WIDTH, HEIGHT = 420, 550
+WIDTH = 420
+HEIGHT = 480
+CUBE_HEIGHT = 550
+INTEGRATED_HEIGHT = 570
 PLOT_TOP, PLOT_BOTTOM = 42, 402
 REFRESH_SECONDS = 0.1
 RECENT_POINTS = 35
@@ -22,26 +25,100 @@ RECENT_TRAIL = (225, 215, 60)
 EDGE = (75, 100, 255)
 BOUNDARY = (65, 210, 245)
 ROBOT = (130, 246, 155)
+PAWN = (75, 175, 255)
+START_COLOR = (90, 235, 120)
+GOAL_COLOR = (40, 210, 255)
+BEST_PATH_COLOR = (255, 120, 255)
 TEXT = (222, 224, 224)
+
 CUBE_BUTTONS = {
     "Start": ((16, 488, 196, 521), (255, 190, 110)),
     "Goal": ((212, 488, 392, 521), (200, 130, 255)),
 }
+INTEGRATED_CUBE_BUTTONS = {
+    "Goal": ((16, 502, 392, 535), (200, 130, 255)),
+}
+CUBE_COLORS = {
+    "Start": (255, 190, 110),
+    "Goal": (200, 130, 255),
+}
 
 
 class MapWindow:
-    def __init__(self, map_data, camera_window_name, camera_width):
+    def __init__(
+        self,
+        map_data,
+        camera_window_name,
+        camera_width,
+        *,
+        pheromone_field=None,
+    ):
         self.map_data = map_data
+        self.pheromone_field = pheromone_field
+        self.has_cubes = hasattr(map_data, "cube_display")
+        self.pawn_positions = getattr(map_data, "pawn_positions", None)
         self.last_refresh = None
         self.cube_points = {}
         self.pending_cube = None
         self.projection = None
         self.click_error = None
+
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
-        cv2.setMouseCallback(WINDOW_NAME, self._click)
         cv2.moveWindow(camera_window_name, 24, 60)
         cv2.moveWindow(WINDOW_NAME, 24 + camera_width + 28, 60)
+        if self.has_cubes or self.pheromone_field is not None:
+            cv2.setMouseCallback(WINDOW_NAME, self._on_mouse)
         self.refresh()
+
+    def _active_buttons(self):
+        return (
+            INTEGRATED_CUBE_BUTTONS
+            if self.pheromone_field is not None
+            else CUBE_BUTTONS
+        )
+
+    def _on_mouse(self, event, x, y, flags, user_data):
+        if event != cv2.EVENT_LBUTTONUP:
+            return
+
+        if self.has_cubes:
+            for name, ((left, top, right, bottom), _) in self._active_buttons().items():
+                if left <= x <= right and top <= y <= bottom:
+                    self.click_error = None
+                    self.pending_cube = None if self.pending_cube == name else name
+                    self.last_refresh = None
+                    return
+
+        if self.projection and 0 <= x < WIDTH and PLOT_TOP <= y <= PLOT_BOTTOM:
+            origin_x, origin_y, scale = self.projection
+            if scale <= 0:
+                return
+            point = ((x - origin_x) / scale, (origin_y - y) / scale)
+
+            if self.pending_cube:
+                self._assign_point(self.pending_cube, point)
+                self.pending_cube = None
+                self.last_refresh = None
+                return
+
+            # モード3ではマップ左クリックだけで直接 Goal を指定できる
+            if self.pheromone_field is not None:
+                self._assign_point("Goal", point)
+                self.last_refresh = None
+
+    def _assign_point(self, name, point):
+        if hasattr(self.map_data, "set_cube_point"):
+            err = self.map_data.set_cube_point(name, point)
+            self.click_error = err
+            if err is not None:
+                return
+        else:
+            self.cube_points[name] = point
+
+        if self.pheromone_field is not None and name == "Goal":
+            self.pheromone_field.set_goal(
+                *point, allow_near_edge=True, trigger_resume=False
+            )
 
     def is_open(self):
         try:
@@ -55,48 +132,51 @@ class MapWindow:
             return
         trail, edges, pose, paused = self.map_data.snapshot()
         bounds = self.map_data.table_bounds()
+        pawns = None if self.pawn_positions is None else self.pawn_positions()
+        pheromone_snap = (
+            None
+            if self.pheromone_field is None
+            else self.pheromone_field.snapshot()
+        )
         cube_points, status = (
-            self.map_data.cube_display() if hasattr(self.map_data, "cube_display")
+            self.map_data.cube_display()
+            if self.has_cubes
             else (self.cube_points, None)
         )
-        image, projection = _render_map(
-            trail, edges, pose, paused, bounds, cube_points, self.pending_cube,
-            self.click_error or status,
+
+        image, self.projection = _render_map(
+            trail,
+            edges,
+            pose,
+            paused,
+            bounds,
+            pawns=pawns,
+            pheromone_snap=pheromone_snap,
+            cube_points=cube_points if self.has_cubes else None,
+            pending_cube=self.pending_cube,
+            status=self.click_error or status,
+            buttons=self._active_buttons(),
         )
         cv2.imshow(WINDOW_NAME, image)
-        self.projection = projection
         self.last_refresh = now
 
-    def _click(self, event, x, y, flags, user_data):
-        if event != cv2.EVENT_LBUTTONUP:
-            return
-        for name, ((left, top, right, bottom), _) in CUBE_BUTTONS.items():
-            if left <= x <= right and top <= y <= bottom:
-                self.click_error = None
-                self.pending_cube = None if self.pending_cube == name else name
-                self.last_refresh = None
-                return
-        if self.pending_cube and self.projection and 0 <= x < WIDTH and PLOT_TOP <= y <= PLOT_BOTTOM:
-            origin_x, origin_y, scale = self.projection
-            point = ((x - origin_x) / scale, (origin_y - y) / scale)
-            if hasattr(self.map_data, "set_cube_point"):
-                self.click_error = self.map_data.set_cube_point(self.pending_cube, point)
-            else:
-                self.cube_points[self.pending_cube] = point
-            self.pending_cube = None
-            self.last_refresh = None
 
-
-def draw_map(trail, edges, pose, paused, bounds=None):
-    image, _ = _render_map(trail, edges, pose, paused, bounds, {}, None)
+def draw_map(trail, edges, pose, paused, bounds=None, *, pawns=None, pheromone_snap=None):
+    image, _ = _render_map(
+        trail,
+        edges,
+        pose,
+        paused,
+        bounds,
+        pawns=pawns,
+        pheromone_snap=pheromone_snap,
+    )
     return image
 
 
-def _render_map(trail, edges, pose, paused, bounds, cube_points, pending_cube, status=None):
-    image = np.full((HEIGHT, WIDTH, 3), BACKGROUND, dtype=np.uint8)
-    segments = () if bounds is None else bounds.segments_mm
-    endpoints = [point for segment in segments for point in segment]
-    points = trail + edges + endpoints or [(0.0, 0.0)]
+def _compute_projection(points):
+    if not points:
+        points = [(0.0, 0.0)]
     xs, ys = zip(*points)
     center_x = (min(xs) + max(xs)) / 2
     center_y = (min(ys) + max(ys)) / 2
@@ -105,13 +185,86 @@ def _render_map(trail, edges, pose, paused, bounds, cube_points, pending_cube, s
     scale = min((WIDTH - 36) / span_x, (PLOT_BOTTOM - PLOT_TOP - 24) / span_y)
     origin_x = WIDTH / 2 - center_x * scale
     origin_y = (PLOT_TOP + PLOT_BOTTOM) / 2 + center_y * scale
+    return origin_x, origin_y, scale
+
+
+def _render_map(
+    trail,
+    edges,
+    pose,
+    paused,
+    bounds=None,
+    *,
+    pawns=None,
+    pheromone_snap=None,
+    cube_points=None,
+    pending_cube=None,
+    status=None,
+    buttons=CUBE_BUTTONS,
+):
+    has_pheromone = pheromone_snap is not None
+    has_cubes = cube_points is not None
+    if has_pheromone and has_cubes:
+        canvas_height = INTEGRATED_HEIGHT
+    elif has_cubes:
+        canvas_height = CUBE_HEIGHT
+    elif has_pheromone:
+        canvas_height = 505
+    else:
+        canvas_height = HEIGHT
+
+    image = np.full((canvas_height, WIDTH, 3), BACKGROUND, dtype=np.uint8)
+    segments = () if bounds is None else bounds.segments_mm
+    endpoints = [point for segment in segments for point in segment]
+    points = list(trail) + list(edges) + endpoints
+    if has_cubes:
+        points.extend(cube_points.values())
+    if has_pheromone:
+        if pheromone_snap["start_mm"] is not None:
+            points.append(pheromone_snap["start_mm"])
+        if pheromone_snap["goal_mm"] is not None:
+            points.append(pheromone_snap["goal_mm"])
+
+    origin_x, origin_y, scale = _compute_projection(points)
 
     def to_pixel(point):
         x, y = point
-        # 地図のY軸は上向き、画像のY軸は下向き。
         return round(origin_x + x * scale), round(origin_y - y * scale)
 
     _draw_grid(image, to_pixel((0.0, 0.0)), round(100 * scale))
+
+    # フェロモンヒートマップと最短経路ライン
+    if has_pheromone:
+        cell_mm = pheromone_snap["cell_size_mm"]
+        half_px = max(3, int(round(cell_mm * scale * 0.46)))
+        goal_cells = pheromone_snap["goal_cells"]
+        max_val = max(goal_cells.values()) if goal_cells else 1.0
+        max_val = max(max_val, 5.0)
+
+        for (gx, gy), val in goal_cells.items():
+            cx, cy = to_pixel((gx * cell_mm, gy * cell_mm))
+            if not (PLOT_TOP <= cy <= PLOT_BOTTOM):
+                continue
+            ratio = min(1.0, val / max_val)
+            color = (
+                int(30 + 30 * ratio),
+                int(45 + 165 * ratio),
+                int(95 + 160 * ratio),
+            )
+            cv2.rectangle(
+                image,
+                (cx - half_px, cy - half_px),
+                (cx + half_px, cy + half_px),
+                color,
+                -1,
+            )
+
+        best_cells = pheromone_snap.get("best_path_cells", [])
+        if len(best_cells) >= 2:
+            best_pixels = [
+                to_pixel((gx * cell_mm, gy * cell_mm)) for gx, gy in best_cells
+            ]
+            _draw_trail(image, best_pixels, BEST_PATH_COLOR, 2)
 
     pixels = [to_pixel(point) for point in trail]
     _draw_trail(image, pixels, TRAIL, 2)
@@ -125,50 +278,155 @@ def _render_map(trail, edges, pose, paused, bounds, cube_points, pending_cube, s
     for edge in edges:
         cv2.drawMarker(image, to_pixel(edge), EDGE, cv2.MARKER_TILTED_CROSS, 14, 2)
 
+    # 発見キューブ (Start) と運搬先 (Goal) の描画・下部ボタン
+    if has_cubes:
+        plot = image[PLOT_TOP:PLOT_BOTTOM + 1]
+        for name in ("Start", "Goal"):
+            if name in cube_points:
+                color = CUBE_COLORS[name]
+                x, y = cube_points[name]
+                half_side = POWER_CUBE_SIDE_MM / 2
+                left_px, top_px = to_pixel((x - half_side, y + half_side))
+                right_px, bottom_px = to_pixel((x + half_side, y - half_side))
+                corner = (left_px, top_px - PLOT_TOP)
+                opposite = (right_px, bottom_px - PLOT_TOP)
+                cv2.rectangle(plot, corner, opposite, color, cv2.FILLED)
+                if right_px - left_px >= 14:
+                    cube_cx, cube_cy = to_pixel((x, y))
+                    cv2.rectangle(
+                        plot,
+                        (corner[0] + 2, corner[1] + 2),
+                        (opposite[0] - 2, opposite[1] - 2),
+                        BACKGROUND,
+                        1,
+                    )
+                    _text(
+                        plot,
+                        name[0],
+                        (cube_cx - 4, cube_cy - PLOT_TOP + 5),
+                        BACKGROUND,
+                        0.42,
+                    )
+
+        for name, ((left, top, right, bottom), color) in buttons.items():
+            active = name == pending_cube
+            cv2.rectangle(
+                image, (left, top), (right, bottom), color, cv2.FILLED if active else 1
+            )
+            label = f"{name} cube" + ("  [set]" if name in cube_points else "")
+            if has_pheromone and name == "Goal":
+                label = "Set Goal (or L-Click map)" + (
+                    "  [set]" if name in cube_points else ""
+                )
+            _text(image, label, (left + 10, top + 22), BACKGROUND if active else color)
+
     if pose is not None:
         x, y, heading = pose
         start_x, start_y = to_pixel((x, y))
-        arrow_end = (start_x + round(17 * cos(heading)), start_y - round(17 * sin(heading)))
+        arrow_end = (
+            start_x + round(17 * cos(heading)),
+            start_y - round(17 * sin(heading)),
+        )
         cv2.circle(image, (start_x, start_y), 5, ROBOT, -1, cv2.LINE_AA)
         cv2.arrowedLine(image, (start_x, start_y), arrow_end, ROBOT, 2, cv2.LINE_AA)
 
-    title = "Map paused" if paused else "Cozmo Map"
-    _text(image, title, (16, 28), TEXT, 0.65)
+    for pawn in pawns or ():
+        _draw_pawn(image, to_pixel(pawn), pawn)
+
+    if paused:
+        title = "Map paused"
+    elif has_pheromone and has_cubes:
+        title = "Cozmo Auto-Search + Cube Map"
+    elif has_pheromone:
+        title = "Cozmo Pheromone Map"
+    elif has_cubes:
+        title = "Cozmo Cube Delivery Map"
+    else:
+        title = "Cozmo Map"
+    _text(image, title, (16, 28), TEXT, 0.60)
     if pose is None:
         _text(image, "Waiting for robot position...", (80, 234), TEXT)
-    _text(image, _size_label(bounds), (16, 425), TEXT, 0.52)
-    _text(image, "Trail", (16, 449), RECENT_TRAIL)
-    _text(image, "X  Edge hit", (80, 449), EDGE)
-    _text(image, "Fitted edge", (181, 449), BOUNDARY)
-    _text(image, "Cozmo", (303, 449), ROBOT)
-    _text(image, "Circle: start of trail", (16, 469), TEXT)
 
-    plot = image[PLOT_TOP:PLOT_BOTTOM + 1]
-    for name, ((left, top, right, bottom), color) in CUBE_BUTTONS.items():
-        if name in cube_points:
-            x, y = cube_points[name]
-            half_side = POWER_CUBE_SIDE_MM / 2
-            left_px, top_px = to_pixel((x - half_side, y + half_side))
-            right_px, bottom_px = to_pixel((x + half_side, y - half_side))
-            corner = (left_px, top_px - PLOT_TOP)
-            opposite = (right_px, bottom_px - PLOT_TOP)
-            cv2.rectangle(plot, corner, opposite, color, cv2.FILLED)
-            if right_px - left_px >= 14:
-                center_x, center_y = to_pixel((x, y))
-                cv2.rectangle(plot, (corner[0] + 2, corner[1] + 2),
-                              (opposite[0] - 2, opposite[1] - 2), BACKGROUND, 1)
-                _text(plot, name[0], (center_x - 4, center_y - PLOT_TOP + 5), BACKGROUND, 0.42)
+    if has_pheromone:
+        best_len = pheromone_snap.get("best_length_mm")
+        status_text = (
+            f"Shortest path: {best_len / 10:.1f} cm  |  {_size_label(bounds)}"
+            if best_len is not None
+            else _size_label(bounds)
+        )
+        _text(image, status_text, (16, 425), TEXT, 0.46)
+        _text(image, "Pheromone", (16, 449), (60, 180, 255))
+        _text(image, "Best", (108, 449), BEST_PATH_COLOR)
+        _text(image, "S:Found", (160, 449), CUBE_COLORS["Start"])
+        _text(image, "G:Goal", (232, 449), CUBE_COLORS["Goal"])
+        _text(image, "Pawn", (302, 449), PAWN)
+        _text(
+            image,
+            "L-Click: Goal  |  H: Home  |  X: Clear  |  C: Cam",
+            (16, 474),
+            TEXT,
+            0.41,
+        )
+        if has_cubes:
+            hint = (
+                "Click the map to place Goal"
+                if pending_cube
+                else (status or "Roaming: auto-finds cubes and delivers to Goal")
+            )
+            _text(image, hint, (16, 558), TEXT, 0.43)
+    else:
+        _text(image, _size_label(bounds), (16, 425), TEXT, 0.52)
+        _text(image, "Trail", (16, 449), RECENT_TRAIL)
+        _text(image, "X  Edge hit", (80, 449), EDGE)
+        _text(image, "Fitted edge", (181, 449), BOUNDARY)
+        _text(image, "Cozmo", (303, 449), ROBOT)
+        _text(image, "Circle: start of trail", (16, 469), TEXT)
+        if has_cubes:
+            hint = (
+                f"Click the map to place the {pending_cube.lower()} marker"
+                if pending_cube
+                else (status or "Select a cube, then click the map")
+            )
+            _text(image, hint, (16, 541), TEXT, 0.44)
 
-        active = name == pending_cube
-        cv2.rectangle(image, (left, top), (right, bottom), color, cv2.FILLED if active else 1)
-        label = f"{name} cube" + ("  [set]" if name in cube_points else "")
-        _text(image, label, (left + 10, top + 22), BACKGROUND if active else color)
-
-    hint = f"Click the map to place the {pending_cube.lower()} marker" if pending_cube else (
-        status or "Select a cube, then click the map"
-    )
-    _text(image, hint, (16, 541), TEXT)
     return image, (origin_x, origin_y, scale)
+
+
+def _draw_pawn(image, pixel, position):
+    x, y = pixel
+    body = np.array(
+        [
+            (x - 8, y - 5),
+            (x - 8, y - 9),
+            (x - 4, y - 10),
+            (x - 2, y - 16),
+            (x + 2, y - 16),
+            (x + 4, y - 10),
+            (x + 8, y - 9),
+            (x + 8, y - 5),
+        ],
+        dtype=np.int32,
+    )
+    cv2.polylines(image, [body], True, BACKGROUND, 3, cv2.LINE_AA)
+    cv2.fillPoly(image, [body], PAWN, cv2.LINE_AA)
+    cv2.circle(image, (x, y - 19), 6, BACKGROUND, -1, cv2.LINE_AA)
+    cv2.circle(image, (x, y - 19), 4, PAWN, -1, cv2.LINE_AA)
+    cv2.circle(image, pixel, 4, BACKGROUND, -1, cv2.LINE_AA)
+    cv2.circle(image, pixel, 2, PAWN, -1, cv2.LINE_AA)
+    label = f"({position[0] / 10:.1f}, {position[1] / 10:.1f})"
+    (label_width, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)
+    label_x = x + 11 if x + 11 + label_width < WIDTH - 5 else x - 11 - label_width
+    cv2.putText(
+        image,
+        label,
+        (label_x, y - 6),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.38,
+        BACKGROUND,
+        3,
+        cv2.LINE_AA,
+    )
+    _text(image, label, (label_x, y - 6), PAWN, 0.38)
 
 
 def _size_label(bounds):
@@ -185,7 +443,6 @@ def _size_label(bounds):
 
 
 def _draw_grid(image, origin, spacing):
-    # 10 cmごとのマス。縮小して密集する場合は省く。
     if spacing < 20:
         return
     origin_x, origin_y = origin
@@ -203,4 +460,6 @@ def _draw_trail(image, pixels, color, thickness):
 
 
 def _text(image, text, position, color, size=0.47):
-    cv2.putText(image, text, position, cv2.FONT_HERSHEY_SIMPLEX, size, color, 1, cv2.LINE_AA)
+    cv2.putText(
+        image, text, position, cv2.FONT_HERSHEY_SIMPLEX, size, color, 1, cv2.LINE_AA
+    )
