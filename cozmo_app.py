@@ -1,17 +1,19 @@
 """実行モードと学習マップを選び、Cozmoに接続する。"""
 
 from functools import partial
+from math import degrees, radians
+from time import monotonic, sleep
 
 from algorithm.mapped_driving import (
     MIN_SENSOR_CLEARANCE_MM,
     TURN_MARGIN_MM,
 )
 from algorithm.mapping.corner_calibration import corner_start_pose
-from algorithm.mapping.drive_map import DriveMap
+from algorithm.mapping.drive_map import DriveMap, POWER_CUBE_SIDE_MM
 from data.roaming_map_files import MAP_DIRECTORY, list_records
 
 
-COZMO_SSID = "Cozmo_613F59"  # Cozmo本体のWi-Fi名に合わせる。
+COZMO_SSID = "Cozmo_613F59"  # 使用するCozmo本体のWi-Fi名に合わせる。
 
 
 def main():
@@ -19,8 +21,8 @@ def main():
         while True:
             print(
                 "\n1. マッピング"
-                "\n2. 実走行試験"
-                "\n3. フェロモン最短経路走行（角2辺タッチ位置補正・スタート/ゴール指定）"
+                "\n2. 実走行試験（キューブ運搬のみ）"
+                "\n3. 自律探索＋キューブ自動回収・フェロモン運搬（ポーン回避・角3点タッチ補正）"
                 "\n0. 終了"
             )
             mode = _choose_number("番号を入力してください > ", 3)
@@ -28,7 +30,7 @@ def main():
                 return 0
 
             drive_map = None
-            start_goal = None
+            goal_mm = None
             if mode == 1:
                 print("長方形の机の中央付近で、Cozmoを最初に測る辺へほぼ直角に向けてください。")
                 print("開始位置と向きに印を付け、段差を検知できる落下防止ガードを設置してください。")
@@ -43,8 +45,13 @@ def main():
                         "マッピングで最初に測った辺（正面）と左側の辺が交わる角から、"
                         "約15〜20cm内側にCozmoを置き、正面の辺へほぼ直角に向けてください。"
                     )
-                    print("※起動直後に自動で正面・左の2辺へ触れて自己位置を補正します（角付近にポーンを置かないでください）。")
-                    start_goal = _prompt_start_goal(drive_map)
+                    print(
+                        "※起動直後に正面2点・左1点で位置と角度を補正したあと、自動で机上を動き回り続けます。"
+                    )
+                    print(
+                        "※カメラを ON にして Goal を指定しておくと、見つけた Power Cube を自動で拾って運びます。"
+                    )
+                    goal_mm = _prompt_goal(drive_map)
 
             input("準備できたらEnterキーで接続します > ")
             from connect.network_check import run
@@ -55,7 +62,7 @@ def main():
                     _start_mode,
                     mode=mode,
                     drive_map=drive_map,
-                    start_goal=start_goal,
+                    goal_mm=goal_mm,
                 ),
             )
     except (EOFError, KeyboardInterrupt):
@@ -66,32 +73,18 @@ def main():
         return 1
 
 
-def _prompt_start_goal(drive_map):
-    """スタート・ゴール座標を入力で決める（空Enterなら角スタート／マップ左クリック指定）。"""
-    inset = MIN_SENSOR_CLEARANCE_MM + drive_map.sensor_forward_mm + TURN_MARGIN_MM
-    default_start, _, _, _, _ = corner_start_pose(
-        drive_map.table, inset, drive_map.sensor_forward_mm
-    )
-
-    print(
-        f"\nスタート地点の初期値（左前角の内側）: ({default_start[0]:.0f}, {default_start[1]:.0f}) mm"
-    )
-    start_mm = _input_point(
-        "スタート座標を x,y (mm) で入力（Enterで角スタートのまま） > ",
+def _prompt_goal(drive_map):
+    """キューブの運び先（Goal）座標を入力（空Enterならマップ画面で左クリック指定）。"""
+    goal_margin = POWER_CUBE_SIDE_MM / 2 ** 0.5
+    return _input_point(
+        "Goal（運搬先）座標を x,y (mm) で入力（Enterでマップ画面左クリック指定） > ",
         drive_map.table,
-        inset,
-        default=default_start,
-    )
-    goal_mm = _input_point(
-        "ゴール座標を x,y (mm) で入力（Enterでマップ画面左クリック指定） > ",
-        drive_map.table,
-        inset,
+        goal_margin,
         default=None,
     )
-    return start_mm, goal_mm
 
 
-def _input_point(prompt, table, inset, *, default):
+def _input_point(prompt, table, margin, *, default):
     while True:
         raw = input(prompt).strip()
         if not raw:
@@ -105,7 +98,7 @@ def _input_point(prompt, table, inset, *, default):
         except ValueError:
             print("数値を入力してください。")
             continue
-        if min(table.clearances(point)) <= inset:
+        if min(table.clearances(point)) <= margin:
             print("机の安全エリアの外側です。もう少し机の内側の座標を入力してください。")
             continue
         return point
@@ -154,8 +147,8 @@ def _choose_number(prompt, largest):
         print(f"0〜{largest}の番号を入力してください。")
 
 
-def _start_mode(robot, *, mode, drive_map, start_goal):
-    from algorithm.mapped_driving import drive_on_map
+def _start_mode(robot, *, mode, drive_map, goal_mm):
+    from algorithm.mapped_driving import CUBE_CAMERA_PITCH_RAD, drive_on_map
     from algorithm.mapping.table_measurement import MeasurementMap, measure_table
     from algorithm.virtual_pheromones.pheromone_field import PheromoneField
     from algorithm.virtual_pheromones.pheromone_navigation import (
@@ -172,10 +165,24 @@ def _start_mode(robot, *, mode, drive_map, start_goal):
         map_data = MeasurementMap()
         drive = partial(measure_table, map_data=map_data)
     elif mode == 2:
+        read_calibration = getattr(robot, "read_camera_calibration", None)
+        if read_calibration is not None:
+            read_calibration(timeout=2.0)
+        robot.set_head_angle(CUBE_CAMERA_PITCH_RAD)
+        deadline = monotonic() + 2.0
+        while abs(robot.head_angle.radians - CUBE_CAMERA_PITCH_RAD) > radians(1.0):
+            if monotonic() >= deadline:
+                angle = degrees(robot.head_angle.radians)
+                print(f"カメラが目標角度に届いていないため、現在の角度（{angle:.1f}°）で試験を続けます。")
+                break
+            sleep(0.05)
         map_data = drive_map
-        pawn_camera = PawnCamera()
-        drive = partial(drive_on_map, drive_map=drive_map, pawn_camera=pawn_camera)
+        drive = partial(drive_on_map, drive_map=drive_map)
     else:
+        read_calibration = getattr(robot, "read_camera_calibration", None)
+        if read_calibration is not None:
+            read_calibration(timeout=2.0)
+
         map_data = drive_map
         pawn_camera = PawnCamera()
         inset = (
@@ -183,15 +190,17 @@ def _start_mode(robot, *, mode, drive_map, start_goal):
             + drive_map.sensor_forward_mm
             + TURN_MARGIN_MM
         )
-        default_start, _, _, _, _ = corner_start_pose(
+        default_home, _, _, _, _ = corner_start_pose(
             drive_map.table, inset, drive_map.sensor_forward_mm
         )
-        start_mm, goal_mm = start_goal or (default_start, None)
+        if goal_mm is not None:
+            drive_map.set_cube_point("Goal", goal_mm)
+
         pheromone_field = PheromoneField(
             table=drive_map.table,
             inset_mm=inset,
             cell_size_mm=TELECOM_CONFIG.pheromone_cell_mm,
-            start_mm=start_mm,
+            start_mm=default_home,
             goal_mm=goal_mm,
             load_existing=TELECOM_CONFIG.load_saved_pheromone,
         )

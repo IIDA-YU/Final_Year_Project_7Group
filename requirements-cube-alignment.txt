@@ -1,0 +1,1 @@
+pycozmo @ git+https://github.com/Kurtisone/pycozmo.git@821a0ed6d8b30efc7ea83c20e5874cdff969aa75

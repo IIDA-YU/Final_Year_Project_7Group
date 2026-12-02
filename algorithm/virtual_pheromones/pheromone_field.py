@@ -65,10 +65,11 @@ class PheromoneField:
     def cell_to_world(self, gx, gy):
         return (gx * self.cell_size_mm, gy * self.cell_size_mm)
 
-    def is_inside_drive_area(self, point_mm):
+    def is_inside_drive_area(self, point_mm, *, allow_near_edge=False):
         if self.table is None:
             return True
-        return min(self.table.clearances(point_mm)) > self.inset_mm
+        margin = 0.0 if allow_near_edge else self.inset_mm
+        return min(self.table.clearances(point_mm)) > margin
 
     def get_start(self):
         with self._lock:
@@ -82,7 +83,7 @@ class PheromoneField:
         with self._lock:
             self._return_home_requested = True
             self._resume_requested = False
-        print("🏠 初期位置（角）へ戻り、2辺タッチ位置補正を行って停止します。")
+        print("🏠 初期位置（角）へ戻り、3点タッチ位置・角度補正を行って停止します。")
 
     def is_return_home_requested(self):
         with self._lock:
@@ -103,19 +104,19 @@ class PheromoneField:
             self._resume_requested = False
             return requested
 
-    def set_start(self, x_mm, y_mm):
+    def set_start(self, x_mm, y_mm, *, allow_near_edge=False):
         point = (float(x_mm), float(y_mm))
-        if not self.is_inside_drive_area(point):
+        if not self.is_inside_drive_area(point, allow_near_edge=allow_near_edge):
             print("⚠️ 机の安全エリア外のためスタート地点を設定できません。もう少し内側を指定してください。")
             return False
         with self._lock:
             self._start_mm = point
-        print(f"🟢 スタート地点を設定: X={point[0]:.0f}mm, Y={point[1]:.0f}mm")
+        print(f"🟢 Start地点を設定: X={point[0]:.0f}mm, Y={point[1]:.0f}mm")
         return True
 
-    def set_goal(self, x_mm, y_mm):
+    def set_goal(self, x_mm, y_mm, *, allow_near_edge=False, trigger_resume=False):
         point = (float(x_mm), float(y_mm))
-        if not self.is_inside_drive_area(point):
+        if not self.is_inside_drive_area(point, allow_near_edge=allow_near_edge):
             print("⚠️ 机の安全エリア外のためゴール地点を設定できません。もう少し内側を指定してください。")
             return False
         with self._lock:
@@ -123,8 +124,9 @@ class PheromoneField:
             self._best_length_mm = None
             self._best_path_cells = []
             self._return_home_requested = False
-            self._resume_requested = True
-        print(f"🎯 ゴール地点を設定: X={point[0]:.0f}mm, Y={point[1]:.0f}mm")
+            if trigger_resume:
+                self._resume_requested = True
+        print(f"🎯 Goal地点を設定: X={point[0]:.0f}mm, Y={point[1]:.0f}mm")
         return True
 
     def clear_pheromones(self):
@@ -233,7 +235,7 @@ class PheromoneField:
 
     def reinforce_path(self, raw_points_mm, layer_name="goal"):
         """
-        スタート↔ゴール到達時に、ループ除去後の経路長 L に反比例する
+        到達時に、ループ除去後の経路長 L に反比例する
         フェロモン (Δτ = Q / L) を付与する。短い経路ほど濃くなる。
         """
         if len(raw_points_mm) < 2:
@@ -354,7 +356,7 @@ class PheromoneField:
             if isinstance(peer_goal, list) and len(peer_goal) == 2:
                 candidate_goal = (float(peer_goal[0]), float(peer_goal[1]))
                 if self._goal_mm is None:
-                    if self.is_inside_drive_area(candidate_goal):
+                    if self.is_inside_drive_area(candidate_goal, allow_near_edge=True):
                         self._goal_mm = candidate_goal
                 elif (
                     math.hypot(

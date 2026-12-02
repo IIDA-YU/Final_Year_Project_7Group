@@ -10,10 +10,15 @@ import numpy as np
 import pycozmo
 from PIL import Image, ImageDraw
 
+from algorithm.mapping.drive_map import CubeFrame, DriveMap
 from algorithm.mapping.map_view import MapWindow
 from algorithm.mapping.roaming_map import RoamingMap
 from camera.camera_adjustment import CameraAdjustment, KEY_HELP, prepare_color_frame
-from camera.pawn_detection import PAWN_VIEW_HEAD_ANGLE_RAD, camera_intrinsics, capture_camera_pose
+from camera.pawn_detection import (
+    PAWN_VIEW_HEAD_ANGLE_RAD,
+    camera_intrinsics,
+    capture_camera_pose,
+)
 from hardware.battery import draw_battery
 from telecommunication.session import EncounterCommSession
 
@@ -40,7 +45,7 @@ def show_camera(
     pawn_camera=None,
     pheromone_field=None,
 ):
-    """映像・走行・マップ表示・フェロモン通信を管理する。"""
+    """映像・走行・マップ表示・キューブ検知・ポーン検知・フェロモン通信を管理する。"""
     detector = None
     adjustment = None
     resources = ExitStack()
@@ -48,6 +53,8 @@ def show_camera(
     map_window = None
     comm_session = None
     requested_camera = None
+    # モード2・統合モード3ともに DriveMap を使っていれば CubeFrame を記録する。
+    cube_map = map_data if isinstance(map_data, DriveMap) else None
 
     def start_camera():
         nonlocal detector, adjustment
@@ -64,8 +71,13 @@ def show_camera(
 
         def receive_image(client, image):
             received_at = time.monotonic()
+            angles = (
+                (client.head_angle.radians, client.pose_pitch.radians)
+                if cube_map is not None
+                else None
+            )
             pose = capture_camera_pose(client) if pawn_camera is not None else None
-            images.append((received_at, image.copy(), pose))
+            images.append((received_at, image.copy(), angles, pose))
 
         event = pycozmo.event.EvtNewRawCameraImage
         handler = robot.add_handler(event, receive_image)
@@ -127,6 +139,8 @@ def show_camera(
             )
         if camera_on:
             images, started_at = start_camera()
+            if cube_map is not None:
+                cube_map.set_camera_on(True)
         else:
             robot.enable_camera(enable=False)
 
@@ -137,15 +151,16 @@ def show_camera(
         print("カメラ画面を選択してキー操作してください。" + KEY_HELP)
         if pheromone_field is not None:
             print(
-                "マップ操作: 左クリック=ゴール指定 / 右クリック=スタート指定 / "
-                "Space・Enter=一時停止から再出発 / H=角へ帰還停止 / X=フェロモン初期化"
+                "マップ操作: [Start cube]/[Goal cube]ボタンで配置 "
+                "（または右クリック=Start / 左クリック=Goal） / "
+                "Space・Enter=出発・再開 / H=角へ帰還停止 / X=フェロモン初期化"
             )
 
         while True:
             now = time.monotonic()
             if camera_on:
-                received_at, image, pose = (
-                    images[-1] if images else (started_at, None, None)
+                received_at, image, angles, pose = (
+                    images[-1] if images else (started_at, None, None, None)
                 )
                 if now - received_at > IMAGE_TIMEOUT:
                     raise RuntimeError(
@@ -159,9 +174,9 @@ def show_camera(
                         DISPLAY_SIZE,
                         Image.Resampling.BILINEAR,
                     )
-                    if pawn_camera is None:
-                        detected_frame = detector.detect_and_draw(frame)
-                    else:
+                    cube_boxes = [] if cube_map is not None else None
+                    on_pawns = None
+                    if pawn_camera is not None:
                         def on_pawns(boxes):
                             pawn_camera.publish(
                                 received_at,
@@ -171,8 +186,22 @@ def show_camera(
                                 camera_intrinsics(robot),
                             )
 
-                        detected_frame = detector.detect_and_draw(
-                            frame, on_pawns=on_pawns
+                    detected_frame = detector.detect_and_draw(
+                        frame,
+                        cube_boxes=cube_boxes,
+                        on_pawns=on_pawns,
+                    )
+                    if cube_map is not None and angles is not None:
+                        pitch_rad, body_pitch_rad = angles
+                        cube_map.record_cube_frame(
+                            CubeFrame(
+                                received_at,
+                                frame.size,
+                                tuple(cube_boxes),
+                                pitch_rad,
+                                body_pitch_rad,
+                                image,
+                            )
                         )
                     processed_at = received_at
 
@@ -218,6 +247,8 @@ def show_camera(
 
             if requested_camera is not None:
                 if requested_camera != camera_on:
+                    if cube_map is not None:
+                        cube_map.set_camera_on(requested_camera)
                     if requested_camera:
                         images, started_at = start_camera()
                         detected_frame = waiting_frame
