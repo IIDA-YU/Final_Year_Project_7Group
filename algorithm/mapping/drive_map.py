@@ -1,7 +1,7 @@
 """実走行用に学習マップを読み込み、画面に表示する走行軌跡・ポーン・キューブを記録する。"""
 
 from dataclasses import dataclass
-from math import atan2, degrees, dist, radians
+from math import atan2, degrees, dist, isfinite, radians
 from threading import Lock
 
 from PIL.Image import Image
@@ -59,20 +59,21 @@ class DriveMap:
         self._paused = False
         self._cube_points = {}
         self._route_claimed = False
-        self._camera_on = False
         self._cube_frame = None
-        self._status = "Set Goal on map, then turn camera ON"
+        self._status = None
 
-    def set_cube_point(self, name, point):
+    def set_goal(self, point):
         with self._lock:
             if self._route_claimed:
-                return f"{name} cube is locked for this run"
+                return "Goal is locked for this run"
+            if not all(map(isfinite, point)):
+                return "Select a point inside the table"
             clearance = min(self.table.clearances(point))
             if clearance <= 0:
                 return "Select a point inside the table"
-            if name == "Goal" and clearance <= POWER_CUBE_SIDE_MM / 2 ** 0.5:
+            if clearance <= POWER_CUBE_SIDE_MM / 2 ** 0.5:
                 return "Select a Goal farther from the table edge"
-            self._cube_points[name] = (float(point[0]), float(point[1]))
+            self._cube_points["Goal"] = (float(point[0]), float(point[1]))
             return None
 
     def set_detected_cube(self, point):
@@ -80,17 +81,13 @@ class DriveMap:
         with self._lock:
             self._cube_points["Start"] = (float(point[0]), float(point[1]))
 
-    def clear_cube_point(self, name):
+    def clear_detected_cube(self):
         with self._lock:
-            self._cube_points.pop(name, None)
+            self._cube_points.pop("Start", None)
 
-    def get_cube_points(self):
+    def get_goal(self):
         with self._lock:
-            return self._cube_points.copy()
-
-    def lock_route(self):
-        with self._lock:
-            self._route_claimed = True
+            return self._cube_points.get("Goal")
 
     def unlock_route(self):
         with self._lock:
@@ -104,33 +101,25 @@ class DriveMap:
         with self._lock:
             self._status = status
 
-    def set_camera_on(self, enabled):
-        with self._lock:
-            self._camera_on = enabled
-            self._cube_frame = None
-
     def record_cube_frame(self, frame):
         with self._lock:
-            if self._camera_on:
-                self._cube_frame = frame
+            self._cube_frame = frame
 
     def cube_frame(self):
         with self._lock:
-            return self._camera_on, self._cube_frame
+            return self._cube_frame
 
-    def claim_route(self):
+    def claim_goal(self):
         with self._lock:
-            if self._camera_on and self._cube_frame is not None and {"Start", "Goal"} <= self._cube_points.keys():
+            goal = self._cube_points.get("Goal")
+            if goal is not None:
                 self._route_claimed = True
-                return self._cube_points["Start"], self._cube_points["Goal"]
-            return None
+            return goal
 
     def correct_start(self, point):
         with self._lock:
-            if not self._camera_on:
-                raise RuntimeError("カメラがOFFになりました。")
             self._cube_points["Start"] = point
-            self._status = "Start cube updated"
+            self._status = "Cube position updated"
 
     def sensor_position(self, position, heading):
         x, y = position

@@ -12,8 +12,8 @@ from algorithm.mapping.drive_map import POWER_CUBE_SIDE_MM
 WINDOW_NAME = "Cozmo Map"
 WIDTH = 420
 HEIGHT = 480
-CUBE_HEIGHT = 550
-INTEGRATED_HEIGHT = 570
+CUBE_HEIGHT = 505
+INTEGRATED_HEIGHT = 520
 PLOT_TOP, PLOT_BOTTOM = 42, 402
 REFRESH_SECONDS = 0.1
 RECENT_POINTS = 35
@@ -26,18 +26,9 @@ EDGE = (75, 100, 255)
 BOUNDARY = (65, 210, 245)
 ROBOT = (130, 246, 155)
 PAWN = (75, 175, 255)
-START_COLOR = (90, 235, 120)
-GOAL_COLOR = (40, 210, 255)
 BEST_PATH_COLOR = (255, 120, 255)
 TEXT = (222, 224, 224)
 
-CUBE_BUTTONS = {
-    "Start": ((16, 488, 196, 521), (255, 190, 110)),
-    "Goal": ((212, 488, 392, 521), (200, 130, 255)),
-}
-INTEGRATED_CUBE_BUTTONS = {
-    "Goal": ((16, 502, 392, 535), (200, 130, 255)),
-}
 CUBE_COLORS = {
     "Start": (255, 190, 110),
     "Goal": (200, 130, 255),
@@ -58,8 +49,6 @@ class MapWindow:
         self.has_cubes = hasattr(map_data, "cube_display")
         self.pawn_positions = getattr(map_data, "pawn_positions", None)
         self.last_refresh = None
-        self.cube_points = {}
-        self.pending_cube = None
         self.projection = None
         self.click_error = None
 
@@ -70,55 +59,27 @@ class MapWindow:
             cv2.setMouseCallback(WINDOW_NAME, self._on_mouse)
         self.refresh()
 
-    def _active_buttons(self):
-        return (
-            INTEGRATED_CUBE_BUTTONS
-            if self.pheromone_field is not None
-            else CUBE_BUTTONS
-        )
-
     def _on_mouse(self, event, x, y, flags, user_data):
-        if event != cv2.EVENT_LBUTTONUP:
+        if (
+            event != cv2.EVENT_LBUTTONUP
+            or self.projection is None
+            or not (0 <= x < WIDTH and PLOT_TOP <= y <= PLOT_BOTTOM)
+        ):
             return
 
+        origin_x, origin_y, scale = self.projection
+        point = ((x - origin_x) / scale, (origin_y - y) / scale)
         if self.has_cubes:
-            for name, ((left, top, right, bottom), _) in self._active_buttons().items():
-                if left <= x <= right and top <= y <= bottom:
-                    self.click_error = None
-                    self.pending_cube = None if self.pending_cube == name else name
-                    self.last_refresh = None
-                    return
-
-        if self.projection and 0 <= x < WIDTH and PLOT_TOP <= y <= PLOT_BOTTOM:
-            origin_x, origin_y, scale = self.projection
-            if scale <= 0:
-                return
-            point = ((x - origin_x) / scale, (origin_y - y) / scale)
-
-            if self.pending_cube:
-                self._assign_point(self.pending_cube, point)
-                self.pending_cube = None
-                self.last_refresh = None
+            self.click_error = self.map_data.set_goal(point)
+            self.last_refresh = None
+            if self.click_error is not None:
                 return
 
-            # モード3ではマップ左クリックだけで直接 Goal を指定できる
-            if self.pheromone_field is not None:
-                self._assign_point("Goal", point)
-                self.last_refresh = None
-
-    def _assign_point(self, name, point):
-        if hasattr(self.map_data, "set_cube_point"):
-            err = self.map_data.set_cube_point(name, point)
-            self.click_error = err
-            if err is not None:
-                return
-        else:
-            self.cube_points[name] = point
-
-        if self.pheromone_field is not None and name == "Goal":
+        if self.pheromone_field is not None:
             self.pheromone_field.set_goal(
                 *point, allow_near_edge=True, trigger_resume=False
             )
+            self.last_refresh = None
 
     def is_open(self):
         try:
@@ -141,7 +102,7 @@ class MapWindow:
         cube_points, status = (
             self.map_data.cube_display()
             if self.has_cubes
-            else (self.cube_points, None)
+            else (None, None)
         )
 
         image, self.projection = _render_map(
@@ -152,10 +113,8 @@ class MapWindow:
             bounds,
             pawns=pawns,
             pheromone_snap=pheromone_snap,
-            cube_points=cube_points if self.has_cubes else None,
-            pending_cube=self.pending_cube,
+            cube_points=cube_points,
             status=self.click_error or status,
-            buttons=self._active_buttons(),
         )
         cv2.imshow(WINDOW_NAME, image)
         self.last_refresh = now
@@ -198,9 +157,7 @@ def _render_map(
     pawns=None,
     pheromone_snap=None,
     cube_points=None,
-    pending_cube=None,
     status=None,
-    buttons=CUBE_BUTTONS,
 ):
     has_pheromone = pheromone_snap is not None
     has_cubes = cube_points is not None
@@ -278,7 +235,7 @@ def _render_map(
     for edge in edges:
         cv2.drawMarker(image, to_pixel(edge), EDGE, cv2.MARKER_TILTED_CROSS, 14, 2)
 
-    # 発見キューブ (Start) と運搬先 (Goal) の描画・下部ボタン
+    # 検出したキューブと運搬先を描画する。
     if has_cubes:
         plot = image[PLOT_TOP:PLOT_BOTTOM + 1]
         for name in ("Start", "Goal"):
@@ -308,18 +265,6 @@ def _render_map(
                         0.42,
                     )
 
-        for name, ((left, top, right, bottom), color) in buttons.items():
-            active = name == pending_cube
-            cv2.rectangle(
-                image, (left, top), (right, bottom), color, cv2.FILLED if active else 1
-            )
-            label = f"{name} cube" + ("  [set]" if name in cube_points else "")
-            if has_pheromone and name == "Goal":
-                label = "Set Goal (or L-Click map)" + (
-                    "  [set]" if name in cube_points else ""
-                )
-            _text(image, label, (left + 10, top + 22), BACKGROUND if active else color)
-
     if pose is not None:
         x, y, heading = pose
         start_x, start_y = to_pixel((x, y))
@@ -344,7 +289,7 @@ def _render_map(
     else:
         title = "Cozmo Map"
     _text(image, title, (16, 28), TEXT, 0.60)
-    if pose is None:
+    if pose is None and not has_cubes:
         _text(image, "Waiting for robot position...", (80, 234), TEXT)
 
     if has_pheromone:
@@ -362,18 +307,11 @@ def _render_map(
         _text(image, "Pawn", (302, 449), PAWN)
         _text(
             image,
-            "L-Click: Goal  |  H: Home  |  X: Clear  |  C: Cam",
+            "L-Click: Goal  |  H: Home  |  Space: Resume  |  X: Clear",
             (16, 474),
             TEXT,
             0.41,
         )
-        if has_cubes:
-            hint = (
-                "Click the map to place Goal"
-                if pending_cube
-                else (status or "Roaming: auto-finds cubes and delivers to Goal")
-            )
-            _text(image, hint, (16, 558), TEXT, 0.43)
     else:
         _text(image, _size_label(bounds), (16, 425), TEXT, 0.52)
         _text(image, "Trail", (16, 449), RECENT_TRAIL)
@@ -381,13 +319,14 @@ def _render_map(
         _text(image, "Fitted edge", (181, 449), BOUNDARY)
         _text(image, "Cozmo", (303, 449), ROBOT)
         _text(image, "Circle: start of trail", (16, 469), TEXT)
-        if has_cubes:
-            hint = (
-                f"Click the map to place the {pending_cube.lower()} marker"
-                if pending_cube
-                else (status or "Select a cube, then click the map")
-            )
-            _text(image, hint, (16, 541), TEXT, 0.44)
+
+    if has_cubes:
+        hint = status or (
+            "Waiting to start..."
+            if "Goal" in cube_points
+            else "Left-click the map to set Goal and start"
+        )
+        _text(image, hint, (16, 504 if has_pheromone else 491), TEXT, 0.44)
 
     return image, (origin_x, origin_y, scale)
 

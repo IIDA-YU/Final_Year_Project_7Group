@@ -1,7 +1,7 @@
 """実行モードと学習マップを選び、Cozmoに接続する。"""
 
 from functools import partial
-from math import degrees, radians
+from math import degrees, isfinite, radians
 from time import monotonic, sleep
 
 from algorithm.mapped_driving import (
@@ -13,7 +13,7 @@ from algorithm.mapping.drive_map import DriveMap, POWER_CUBE_SIDE_MM
 from data.roaming_map_files import MAP_DIRECTORY, list_records
 
 
-COZMO_SSID = "Cozmo_613F59"  # 使用するCozmo本体のWi-Fi名に合わせる。
+COZMO_SSID = "Cozmo_42A832"  # 使用するCozmo本体のWi-Fi名に合わせる。
 
 
 def main():
@@ -40,16 +40,17 @@ def main():
                     continue
                 if mode == 2:
                     print("選んだマップを記録したときと同じ位置・向きにCozmoを置いてください。")
+                    print("マップでGoalを指定すると、Power Cubeを探して運搬を開始します。")
                 else:
                     print(
                         "マッピングで最初に測った辺（正面）と左側の辺が交わる角から、"
                         "約15〜20cm内側にCozmoを置き、正面の辺へほぼ直角に向けてください。"
                     )
                     print(
-                        "※起動直後に正面2点・左1点で位置と角度を補正したあと、自動で机上を動き回り続けます。"
+                        "Goalを指定すると、正面2点・左1点で位置と角度を補正します。"
                     )
                     print(
-                        "※カメラを ON にして Goal を指定しておくと、見つけた Power Cube を自動で拾って運びます。"
+                        "補正後は机上を探索し、見つけたPower Cubeを拾ってGoalに運びます。"
                     )
                     goal_mm = _prompt_goal(drive_map)
 
@@ -98,7 +99,7 @@ def _input_point(prompt, table, margin, *, default):
         except ValueError:
             print("数値を入力してください。")
             continue
-        if min(table.clearances(point)) <= margin:
+        if not all(map(isfinite, point)) or min(table.clearances(point)) <= margin:
             print("机の安全エリアの外側です。もう少し机の内側の座標を入力してください。")
             continue
         return point
@@ -194,7 +195,7 @@ def _start_mode(robot, *, mode, drive_map, goal_mm):
             drive_map.table, inset, drive_map.sensor_forward_mm
         )
         if goal_mm is not None:
-            drive_map.set_cube_point("Goal", goal_mm)
+            drive_map.set_goal(goal_mm)
 
         pheromone_field = PheromoneField(
             table=drive_map.table,
@@ -217,7 +218,6 @@ def _start_mode(robot, *, mode, drive_map, goal_mm):
         show_map=True,
         telecom_config=TELECOM_CONFIG,
         map_data=map_data,
-        camera_enabled=None,
         pawn_camera=pawn_camera,
         pheromone_field=pheromone_field,
     )

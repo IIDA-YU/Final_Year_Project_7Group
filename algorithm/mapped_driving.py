@@ -1,4 +1,4 @@
-"""学習マップを使ってStartキューブを拾い、Goalまで運ぶ。"""
+"""学習マップを使ってPower Cubeを見つけ、Goalまで運ぶ。"""
 
 from dataclasses import dataclass, replace
 from math import atan2, ceil, cos, degrees, dist, radians, sin, sqrt
@@ -169,12 +169,13 @@ def acquire_and_pickup_cube(
     read_aligned,
     drive_map,
     inset,
-    target,
+    target=None,
     *,
     raise_on_not_found=False,
 ):
     """
-    Start付近でPower Cubeを探索・接近し、側面マーカーで正面合わせをして持ち上げる。
+    Power Cubeを探索・接近し、側面マーカーで正面合わせをして持ち上げる。
+    targetがない場合はその場で周囲を見回してキューブを探す。
     戻り値: (最新state, 持ち上げ高さmm または None, 実測キューブ座標 または None)
     """
     table = drive_map.table
@@ -186,13 +187,15 @@ def acquire_and_pickup_cube(
         if abs(robot.head_angle.radians - CUBE_CAMERA_PITCH_RAD) <= radians(2.0):
             break
 
-    if min(table.clearances(target)) <= inset + FORWARD_LOOKAHEAD_MM:
-        print("Startは机の縁に近いため、内側の走行可能な範囲から探します。")
-
-    drive_map.set_status("Heading toward Start")
-    state = _turn_toward(
-        robot, read_aligned, state, table, inset, _bearing(state.position, target)
-    )
+    if target is not None:
+        if min(table.clearances(target)) <= inset + FORWARD_LOOKAHEAD_MM:
+            print("キューブは机の縁に近いため、内側の走行可能な範囲から探します。")
+        drive_map.set_status("Heading toward detected cube")
+        state = _turn_toward(
+            robot, read_aligned, state, table, inset, _bearing(state.position, target)
+        )
+    else:
+        drive_map.set_status("Searching for Power Cube...")
     scan_heading = state.heading_deg
     scan_step = 0
     previous_cube = None
@@ -204,13 +207,14 @@ def acquire_and_pickup_cube(
         )
         if cube is not None:
             if previous_cube is None:
-                drive_map.set_status("Approaching Start cube")
+                drive_map.set_detected_cube(cube)
+                drive_map.set_status("Approaching Power Cube")
             previous_cube = cube
             gap = dist(state.position, cube) - CUBE_STANDOFF_MM
             if gap <= MIN_STEP_MM:
                 drive_map.correct_start(cube)
                 print(
-                    f"Startキューブの位置を更新しました。X={cube[0]:.1f} mm, Y={cube[1]:.1f} mm"
+                    f"キューブの位置を更新しました。X={cube[0]:.1f} mm, Y={cube[1]:.1f} mm"
                 )
                 carry_height = _pick_up_cube(
                     robot, read_aligned, drive_map, inset, cube
@@ -242,12 +246,12 @@ def acquire_and_pickup_cube(
 
             if previous_cube is not None:
                 if raise_on_not_found:
-                    raise RuntimeError("接近中にStartキューブを見失いました。")
-                print("⚠️ 接近中にStartキューブを見失いました。")
+                    raise RuntimeError("接近中にPower Cubeを見失いました。")
+                print("⚠️ 接近中にPower Cubeを見失いました。")
                 return state, None, None
             gap = (
                 dist(state.position, target) - START_STANDOFF_MM
-                if not scan_step
+                if target is not None and not scan_step
                 else 0.0
             )
 
@@ -259,10 +263,10 @@ def acquire_and_pickup_cube(
             state = _advance_step(robot, read_aligned, state, distance)
         elif cube is not None:
             drive_map.correct_start(cube)
-            print("机の縁の手前で停止し、Startキューブの位置を更新しました。")
+            print("机の縁の手前で停止し、キューブの位置を更新しました。")
             return state, None, cube
         elif scan_step < 7:
-            drive_map.set_status("Searching near Start")
+            drive_map.set_status("Searching for Power Cube...")
             scan_step += 1
             state = _turn_toward(
                 robot,
@@ -274,8 +278,8 @@ def acquire_and_pickup_cube(
             )
         else:
             if raise_on_not_found:
-                raise RuntimeError("Start付近にキューブを検知できませんでした。")
-            print("⚠️ Start付近にキューブを検知できませんでした。")
+                raise RuntimeError("Power Cubeを検知できませんでした。")
+            print("⚠️ Power Cubeを検知できませんでした。")
             return state, None, None
 
 
@@ -298,11 +302,14 @@ def drop_cube_in_place(robot, read, drive_map, inset):
 
 
 def _navigate(robot, read, drive_map):
+    goal = drive_map.claim_goal()
+    if goal is None:
+        raise RuntimeError("マップでGoalを指定してください。")
     table = drive_map.table
     start_x, start_y = drive_map.start_position
     origin = None
     rotation = 0.0
-    deadline = None
+    deadline = monotonic() + RUN_TIMEOUT_SECONDS
     # 旋回中のセンサー軌道全体が内側に収まるよう、機体原点の制限を決める。
     inset = MIN_SENSOR_CLEARANCE_MM + drive_map.sensor_forward_mm + TURN_MARGIN_MM
 
@@ -323,25 +330,15 @@ def _navigate(robot, read, drive_map):
             drive_map.record_cliff(position, heading)
             raise RuntimeError("走行中に段差を検知しました。マップとCozmoの位置を確認してください。")
 
-        if deadline is None:
-            return replace(state, position=position, heading_deg=heading)
         if monotonic() >= deadline:
             raise RuntimeError("キューブの運搬試験が時間内に完了しませんでした。")
-        if not drive_map.cube_frame()[0]:
-            raise RuntimeError("走行中にカメラがOFFになりました。")
         sensor = drive_map.sensor_position(position, heading)
         if min(table.clearances(sensor)) <= MIN_SENSOR_CLEARANCE_MM + STOP_MARGIN_MM:
             raise RuntimeError("センサーが机の端に近づきすぎました。マップとCozmoの位置を確認してください。")
         return replace(state, position=position, heading_deg=heading)
 
-    state = read_aligned()
-    while (route := drive_map.claim_route()) is None:
-        state = read_aligned()
-
-    target, goal = route
-    deadline = monotonic() + RUN_TIMEOUT_SECONDS
     _, carry_height, _ = acquire_and_pickup_cube(
-        robot, read_aligned, drive_map, inset, target, raise_on_not_found=True
+        robot, read_aligned, drive_map, inset, raise_on_not_found=True
     )
     if carry_height is not None:
         deadline = monotonic() + RUN_TIMEOUT_SECONDS
@@ -385,16 +382,16 @@ def _observe_cube(read, drive_map, target, previous_cube):
     stopped_at = monotonic()
     while True:
         state = read()
-        _, frame = drive_map.cube_frame()
+        frame = drive_map.cube_frame()
         now = monotonic()
         if frame is not None and frame.received_at >= max(stopped_at, now - 2.0):
             candidates = (
                 point for point in _cube_positions(state, *frame.size, frame.boxes, frame.pitch_rad)
-                if dist(point, target) <= START_SEARCH_RADIUS_MM
-                and min(drive_map.table.clearances(point)) > 0
+                if min(drive_map.table.clearances(point)) > 0
+                and (target is None or dist(point, target) <= START_SEARCH_RADIUS_MM)
                 and (previous_cube is None or dist(point, previous_cube) <= 60.0)
             )
-            reference = previous_cube if previous_cube is not None else target
+            reference = previous_cube or target or state.position
             return (
                 state,
                 min(candidates, key=lambda point: dist(point, reference), default=None),
@@ -772,7 +769,7 @@ def _fresh_cube_frames(read, drive_map, timeout):
         if now - started_at >= timeout:
             yield state, None
             return
-        _, frame = drive_map.cube_frame()
+        frame = drive_map.cube_frame()
         if frame is None or frame.received_at <= max(last_frame_at, now - 2.0):
             continue
         last_frame_at = frame.received_at

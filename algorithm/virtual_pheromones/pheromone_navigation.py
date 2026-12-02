@@ -135,6 +135,8 @@ def drive_with_pheromones(robot, drive_map, pheromone_field, *, pawn_camera=None
 
 
 def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
+    if drive_map.get_goal() is None:
+        raise RuntimeError("マップでGoalを指定してください。")
     table = drive_map.table
     inset = MIN_SENSOR_CLEARANCE_MM + drive_map.sensor_forward_mm + TURN_MARGIN_MM
     default_corner_pos, front_heading, _, _, _ = corner_start_pose(
@@ -226,8 +228,6 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
             raise RuntimeError(
                 "キューブ操作中に段差を検知しました。マップとCozmoの位置を確認してください。"
             )
-        if not drive_map.cube_frame()[0]:
-            raise RuntimeError("キューブ操作中にカメラがOFFになりました。")
         sensor = drive_map.sensor_position(position, heading)
         if min(table.clearances(sensor)) <= MIN_SENSOR_CLEARANCE_MM + STOP_MARGIN_MM:
             raise RuntimeError(
@@ -374,7 +374,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
     flush_vision_after_special_action(restore_pawn_head=True)
     state = read_aligned()
     drive_map.unlock_route()
-    drive_map.clear_cube_point("Start")
+    drive_map.clear_detected_cube()
 
     # phase: "roam" | "to_pickup" | "to_goal" | "to_home"
     phase = "roam"
@@ -390,14 +390,10 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
     avoid_cubes = []   # [(point, expire_at)] 拾わないキューブへの突撃防止リスト
     deliveries_since_cal = 0
     cube_detect_resume_at = 0.0
-    no_goal_log_at = 0.0
     path_history = [state.position]
     recent_cells = []
     home_parked = False
     consecutive_escapes = 0
-
-    def get_current_goal():
-        return drive_map.get_cube_points().get("Goal") or pheromone_field.get_goal()
 
     def prune_cube_lists(now):
         failed_cubes[:] = [(pt, exp) for pt, exp in failed_cubes if now < exp]
@@ -433,8 +429,8 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
 
     def latest_cube_frame(*, min_frame_at=0.0):
         now = monotonic()
-        cam_on, frame = drive_map.cube_frame()
-        if not cam_on or frame is None:
+        frame = drive_map.cube_frame()
+        if frame is None:
             return None
         if frame.received_at < max(min_frame_at, now - 1.2):
             return None
@@ -466,7 +462,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
             return []
 
         prune_cube_lists(now)
-        goal_pt = get_current_goal()
+        goal_pt = drive_map.get_goal()
         candidates = []
         for raw_pt in _cube_positions(
             cur_state, *frame.size, frame.boxes, frame.pitch_rad
@@ -478,10 +474,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
             if d > MAX_CUBE_DETECT_DIST_MM:
                 continue
             if only_free:
-                if (
-                    goal_pt is not None
-                    and dist(pt, goal_pt) <= GOAL_CUBE_IGNORE_RADIUS_MM
-                ):
+                if dist(pt, goal_pt) <= GOAL_CUBE_IGNORE_RADIUS_MM:
                     continue
                 if any(
                     dist(pt, fpt) <= FAILED_CUBE_IGNORE_RADIUS_MM
@@ -516,9 +509,6 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
 
     def scan_around_for_cube(cur_state):
         """その場で55°ずつ360°を見渡し、見つけ次第すぐ座標を返す。"""
-        cam_on, _ = drive_map.cube_frame()
-        if not cam_on or get_current_goal() is None:
-            return cur_state, None
         if min(table.clearances(cur_state.position)) <= inset:
             return cur_state, None
 
@@ -635,7 +625,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
         recent_cells.clear()
         consecutive_escapes = 0
         drive_map.unlock_route()
-        drive_map.clear_cube_point("Start")
+        drive_map.clear_detected_cube()
         if reason_status:
             drive_map.set_status(reason_status)
 
@@ -749,7 +739,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                 state = read_aligned()
                 deliveries_since_cal = 0
                 drive_map.unlock_route()
-                drive_map.clear_cube_point("Start")
+                drive_map.clear_detected_cube()
                 drive_map.set_status("Parked at Home (Space to resume)")
                 print(
                     "✅ 初期位置へ正確に戻って停止しました"
@@ -772,14 +762,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
 
         # --- Phase 0: 自律探索（その場スキャン ＋ 中央→4エリア巡回） ---
         elif phase == "roam":
-            cam_on, _ = drive_map.cube_frame()
-            goal_pt = get_current_goal()
-            if not cam_on:
-                drive_map.set_status("Roaming (turn camera ON to find cubes)")
-            elif goal_pt is None:
-                drive_map.set_status("Roaming (L-Click map to set Goal)")
-            else:
-                drive_map.set_status("Roaming: searching for Power Cube...")
+            drive_map.set_status("Roaming: searching for Power Cube...")
 
             # ポーン確認中・未登録ポーンが見えている間はポーン処理を最優先する
             if not has_unconfirmed_pawn_visible():
@@ -797,11 +780,9 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     )
                     if confirmation.waiting:
                         continue
-                    goal_pt = get_current_goal()
-
-                    if spotted is not None and goal_pt is not None:
+                    if spotted is not None:
                         active_pickup = spotted
-                        active_goal = goal_pt
+                        active_goal = drive_map.get_goal()
                         flank_waypoint = None
                         need_scan = False
                         drive_map.set_detected_cube(spotted)
@@ -822,14 +803,6 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                             if all_cands
                             else _ahead(state.position, state.heading_deg, 115.0)
                         )
-                        if spotted is not None and goal_pt is None:
-                            drive_map.set_detected_cube(spotted)
-                            if monotonic() - no_goal_log_at >= 5.0:
-                                no_goal_log_at = monotonic()
-                                print(
-                                    "📦 Power Cube を発見しましたが Goal が未設定です。"
-                                    "突撃しないよう避けて探索を続けます（マップ左クリックでGoal指定）。"
-                                )
                         register_avoid_cube(obstacle_pt, ttl=AVOID_CUBE_TTL_SEC)
                         roam_target = None
                         if close_ahead or clipped_bottom:
@@ -846,12 +819,12 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                         continue
 
                 # 2. スキャン予約があれば、移動前にその場でぐるっと360°見渡す
-                if need_scan and cam_on and goal_pt is not None and monotonic() >= cube_detect_resume_at:
+                if need_scan and monotonic() >= cube_detect_resume_at:
                     need_scan = False
                     state, scanned_cube = scan_around_for_cube(state)
                     if scanned_cube is not None:
                         active_pickup = scanned_cube
-                        active_goal = get_current_goal()
+                        active_goal = drive_map.get_goal()
                         flank_waypoint = None
                         drive_map.set_detected_cube(scanned_cube)
                         phase = "to_pickup"
@@ -1007,7 +980,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                         msg = str(exc)
                         if any(
                             fatal in msg
-                            for fatal in ("段差", "カメラがOFF", "センサーが机の端")
+                            for fatal in ("段差", "センサーが机の端")
                         ):
                             raise
                         print(f"⚠️ キューブ持ち上げをスキップして探索へ戻ります: {msg}")
@@ -1017,14 +990,12 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     if found_cube is not None:
                         active_pickup = found_cube
 
-                    goal_pt = get_current_goal()
-                    if picked_height is not None and goal_pt is not None:
+                    if picked_height is not None:
                         state, carry_height = prepare_carry_posture(
                             state, picked_height
                         )
                         carrying = True
-                        active_goal = goal_pt
-                        drive_map.lock_route()
+                        active_goal = drive_map.claim_goal()
                         state = read_aligned()
                         phase = "to_goal"
                         path_history = [state.position]
@@ -1036,13 +1007,6 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                             "既知マップ・フェロモン経路に沿って Goal へ運搬します。"
                         )
                     else:
-                        if picked_height is not None:
-                            state = drop_cube_in_place(
-                                robot,
-                                lambda: read_for_cube(check_pawns=False),
-                                drive_map,
-                                inset,
-                            )
                         carrying = False
                         carry_height = None
                         back_clear = table.approaching_edge(
@@ -1120,7 +1084,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                 deliveries_since_cal += 1
                 cube_detect_resume_at = monotonic() + POST_DELIVERY_COOLDOWN_SEC
                 drive_map.unlock_route()
-                drive_map.clear_cube_point("Start")
+                drive_map.clear_detected_cube()
 
                 if (
                     CALIBRATE_EVERY_N_DELIVERIES > 0
