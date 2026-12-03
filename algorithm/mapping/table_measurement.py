@@ -4,7 +4,13 @@ from dataclasses import replace
 from math import dist, radians
 from threading import Lock
 
-from algorithm.mapping.measurement_geometry import fit_baseline, measured_bounds, position_on_axis
+from algorithm.mapping.measurement_geometry import (
+    BaselineFitError,
+    fit_baseline,
+    fit_rechecked_baseline,
+    measured_bounds,
+    position_on_axis,
+)
 from algorithm.mapping.measurement_motion import SENSOR_FORWARD_MM, MeasurementMotion
 from algorithm.mapping.table_bounds import TableBounds
 from algorithm.table_roaming import drive_in_background
@@ -17,6 +23,9 @@ MAX_BACKOFF_EXTRA_MM = 35.0
 MAX_OUTWARD_SHIFT_MM = 10.0
 MAX_INWARD_SHIFT_MM = 45.0
 LATERAL_TOLERANCE_MM = 6.0
+MAPPING_TRAVEL_SPEED = 45.0
+MAPPING_TRAVEL_SLOW_ZONE_MM = 25.0
+MAPPING_TURN_SPEED = 22.0
 
 
 class MeasurementMap:
@@ -24,13 +33,22 @@ class MeasurementMap:
 
     def __init__(self):
         self._lock = Lock()
-        self._origin = None
-        self._start_heading = None
-        self._pose = None
-        self._trail = []
-        self._edges = []
-        self._bounds = TableBounds()
-        self._paused = False
+        self.reset()
+
+    def reset(self, *, retry_pending=False):
+        with self._lock:
+            self._origin = None
+            self._start_heading = None
+            self._pose = None
+            self._trail = []
+            self._edges = []
+            self._bounds = TableBounds()
+            self._paused = retry_pending
+            self._retry_pending = retry_pending
+
+    def retry_pending(self):
+        with self._lock:
+            return self._retry_pending
 
     def record_pose(self, state):
         with self._lock:
@@ -83,14 +101,23 @@ def measure_table(robot, map_data):
             return map_data.record_pose(read())
 
         try:
-            motion = MeasurementMotion(robot, read_and_record)
+            motion = MeasurementMotion(
+                robot, read_and_record,
+                travel_speed=MAPPING_TRAVEL_SPEED,
+                travel_slow_zone_mm=MAPPING_TRAVEL_SLOW_ZONE_MM,
+                turn_speed=MAPPING_TURN_SPEED,
+            )
             bounds = _measure(motion, map_data)
             map_data.finish(bounds)
-            print(f"6点の計測が完了しました。推定寸法 {bounds.axis_u_mm / 10:.1f} × {bounds.axis_v_mm / 10:.1f} cm")
+            print(f"四辺の計測が完了しました。推定寸法 {bounds.axis_u_mm / 10:.1f} × {bounds.axis_v_mm / 10:.1f} cm")
         finally:
             map_data.pause()
 
-    return drive_in_background(robot, drive)
+    def reset_for_retry():
+        map_data.reset(retry_pending=True)
+        print("計測データをリセットしました。Cozmoを机の中央に置き直し、最初に測る辺へ向けて、マップ画面でEnterを押してください。")
+
+    return drive_in_background(robot, drive, on_error=reset_for_retry)
 
 
 def _measure(motion, map_data):
@@ -109,27 +136,41 @@ def _measure(motion, map_data):
     middle = probe(initial_heading, "② 基準辺・中央")
     reference = motion.move(initial_heading, -BACKOFF_MM).position
 
-    _move_lateral(motion, reference, initial_heading, SIDE_STEP_MM)
+    _move_lateral(motion, reference, initial_heading, SIDE_STEP_MM, from_offset=0.0)
     motion.rotate_to(initial_heading)
     first = probe(initial_heading, "① 基準辺・片側")
-    edge_depth, _ = position_on_axis(motion.read().position, reference, initial_heading)
-    if edge_depth > BACKOFF_MM + MAX_BACKOFF_EXTRA_MM:
-        raise RuntimeError("①から②の後退位置へ戻るための距離が長すぎます。")
-    retreat = max(BACKOFF_MM, edge_depth - MAX_OUTWARD_SHIFT_MM)
-    motion.move(initial_heading, -retreat)
+    _retreat_to_reference(motion, reference, initial_heading)
 
-    _move_lateral(motion, reference, initial_heading, -SIDE_STEP_MM)
+    _move_lateral(motion, reference, initial_heading, -SIDE_STEP_MM, from_offset=SIDE_STEP_MM)
     motion.rotate_to(initial_heading)
     last = probe(initial_heading, "③ 基準辺・反対側")
-    motion.move(initial_heading, -BACKOFF_MM)
-
-    baseline = fit_baseline(first, middle, last, initial_heading)
+    try:
+        baseline = fit_baseline(first, middle, last, initial_heading)
+    except BaselineFitError as error:
+        print(f"{error} 基準辺の間を2か所追加で計測します。")
+        _retreat_to_reference(motion, reference, initial_heading)
+        half_step = SIDE_STEP_MM / 2
+        _move_lateral(motion, reference, initial_heading, -half_step, from_offset=-SIDE_STEP_MM)
+        motion.rotate_to(initial_heading)
+        recheck_last = probe(initial_heading, "基準辺・③と②の間")
+        _retreat_to_reference(motion, reference, initial_heading)
+        _move_lateral(motion, reference, initial_heading, half_step, from_offset=-half_step)
+        motion.rotate_to(initial_heading)
+        recheck_first = probe(initial_heading, "基準辺・②と①の間")
+        _retreat_to_reference(motion, reference, initial_heading)
+        baseline = fit_rechecked_baseline(
+            (first, recheck_first, middle, recheck_last, last), initial_heading
+        )
+        _move_lateral(motion, reference, initial_heading, 0.0, from_offset=half_step)
+    else:
+        motion.move(initial_heading, -BACKOFF_MM)
+        toward_middle = baseline.tangent_deg + 180.0
+        motion.rotate_to(toward_middle)
+        motion.move(toward_middle, SIDE_STEP_MM)
     map_data.set_bounds(baseline.visible_bounds())
 
-    # 基準辺の向きで中央へ戻り、法線で④、接線の両方向で⑤⑥を測る。
+    # 法線で④、接線の両方向で⑤⑥を測る。
     toward_middle = baseline.tangent_deg + 180.0
-    motion.rotate_to(toward_middle)
-    motion.move(toward_middle, SIDE_STEP_MM)
     inward = baseline.outward_deg + 180.0
     motion.rotate_to(inward)
     opposite = probe(inward, "④ 基準辺の向かい")
@@ -146,8 +187,16 @@ def _measure(motion, map_data):
     return measured_bounds(baseline, opposite, first_side, second_side)
 
 
-def _move_lateral(motion, reference, initial_heading, offset):
-    direction = 1 if offset > 0 else -1
+def _retreat_to_reference(motion, reference, heading):
+    edge_depth, _ = position_on_axis(motion.read().position, reference, heading)
+    if edge_depth > BACKOFF_MM + MAX_BACKOFF_EXTRA_MM:
+        raise RuntimeError("基準辺から後退位置へ戻るための距離が長すぎます。")
+    motion.move(heading, -max(BACKOFF_MM, edge_depth))
+
+
+def _move_lateral(motion, reference, initial_heading, offset, *, from_offset):
+    lateral_delta = offset - from_offset
+    direction = 1 if lateral_delta > 0 else -1
     travel_heading = initial_heading + direction * 90.0
     motion.rotate_to(travel_heading)
     start = motion.read().position
@@ -156,7 +205,7 @@ def _move_lateral(motion, reference, initial_heading, offset):
 
     # 旋回後の実際の座標から、②を基準とした目標横座標までの距離を求める。
     distance = direction * (offset - lateral)
-    max_travel = (SIDE_STEP_MM if direction > 0 else 2 * SIDE_STEP_MM) + 30.0
+    max_travel = abs(lateral_delta) + 30.0
     if not -LATERAL_TOLERANCE_MM <= distance <= max_travel:
         raise RuntimeError("横移動の目標が予定の範囲を外れています。")
     if distance <= LATERAL_TOLERANCE_MM:

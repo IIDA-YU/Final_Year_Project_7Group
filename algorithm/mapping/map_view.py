@@ -1,5 +1,6 @@
 """走行マップ（マッピング・キューブ運搬・自律探索フェロモン統合）をOpenCVウィンドウに描画する。"""
 
+from contextlib import ExitStack
 from math import cos, dist, radians, sin
 from time import monotonic
 
@@ -51,8 +52,8 @@ class MapWindow:
     def __init__(
         self,
         map_data,
-        camera_window_name,
-        camera_width,
+        camera_window_name=None,
+        camera_width=0,
         *,
         pheromone_field=None,
         start_corners=(),
@@ -71,8 +72,11 @@ class MapWindow:
         self.start_corner_locked = False
 
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
-        cv2.moveWindow(camera_window_name, 24, 60)
-        cv2.moveWindow(WINDOW_NAME, 24 + camera_width + 28, 60)
+        if camera_window_name is None:
+            cv2.moveWindow(WINDOW_NAME, 24, 60)
+        else:
+            cv2.moveWindow(camera_window_name, 24, 60)
+            cv2.moveWindow(WINDOW_NAME, 24 + camera_width + 28, 60)
         if self.has_cubes or self.pheromone_field is not None:
             cv2.setMouseCallback(WINDOW_NAME, self._on_mouse)
         self.refresh()
@@ -148,7 +152,7 @@ class MapWindow:
         except cv2.error:
             return False
 
-    def refresh(self):
+    def refresh(self, *, display_status=None):
         now = monotonic()
         if self.last_refresh is not None and now - self.last_refresh < REFRESH_SECONDS:
             return
@@ -186,13 +190,38 @@ class MapWindow:
             pheromone_snap=pheromone_snap,
             cube_points=cube_points if self.has_cubes else None,
             pending_cube=self.pending_cube,
-            status=self.click_error or status,
+            status=self.click_error or display_status or status,
             buttons=self._active_buttons(),
             start_corners=start_corners,
             selected_corner=self.selected_corner,
         )
         cv2.imshow(WINDOW_NAME, image)
         self.last_refresh = now
+
+
+def show_measurement_map(map_data, start_measurement):
+    """計測ワーカーを動かし、失敗時はマップ画面から再試行できるようにする。"""
+    try:
+        map_window = MapWindow(map_data)
+        print("マップ画面でQ・Esc・閉じるボタンを押すと終了します。")
+        with ExitStack() as attempt:
+            attempt.enter_context(start_measurement())
+            while True:
+                key = cv2.waitKey(30) & 0xFF
+                if key in (ord("q"), ord("Q"), 27) or not map_window.is_open():
+                    break
+                if key in (10, 13) and map_data.retry_pending():
+                    attempt.close()
+                    map_data.reset()
+                    attempt.enter_context(start_measurement())
+                status = (
+                    "Reposition Cozmo and press Enter to retry"
+                    if map_data.retry_pending()
+                    else None
+                )
+                map_window.refresh(display_status=status)
+    finally:
+        cv2.destroyAllWindows()
 
 
 def draw_map(trail, edges, pose, paused, bounds=None, *, pawns=None, pheromone_snap=None):
@@ -390,7 +419,8 @@ def _render_map(
         title = "Cozmo Map"
     _text(image, title, (16, 28), TEXT, 0.60)
     if pose is None and not start_corners:
-        _text(image, "Waiting for robot position...", (80, 234), TEXT)
+        message = status or "Waiting for robot position..."
+        _text(image, message, (35, 234), TEXT)
 
     if has_pheromone:
         best_len = pheromone_snap.get("best_length_mm")

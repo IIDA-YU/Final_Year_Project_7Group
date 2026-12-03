@@ -1,6 +1,7 @@
 """机の角（正面の辺2点＋左側の辺1点）に段差センサーを当てて位置と角度を補正する。"""
 
 from dataclasses import dataclass
+from functools import partial
 from math import atan2, degrees, dist
 from time import monotonic
 
@@ -14,6 +15,8 @@ PREFERRED_CORNER_MARGIN_MM = 150.0
 MIN_CORNER_EXTRA_MM = 45.0
 SAFE_TARGET_EXTRA_MM = 25.0
 MAX_EDGE_SHIFT_MM = 120.0
+MAX_CALIBRATION_SCAN_MM = 950.0
+MAX_CALIBRATION_SCAN_SECONDS = 65.0
 MAX_ANGLE_CORRECTION_DEG = 25.0
 FRONT_SECOND_BACKOFF_MM = 75.0
 FRONT_LATERAL_STEP_MM = 70.0
@@ -107,6 +110,11 @@ def calibrate_at_corner(
 
     sensor_delta = drive_map.sensor_forward_mm - SENSOR_FORWARD_MM
     motion = MeasurementMotion(robot, read_mapped)
+    probe = partial(
+        motion.probe,
+        max_distance_mm=MAX_CALIBRATION_SCAN_MM,
+        timeout_seconds=MAX_CALIBRATION_SCAN_SECONDS,
+    )
 
     phase = "起動前" if initial else "帰還時"
     print(f"🧭 [{phase}] 初期位置{corner.number}の角（正面2点→左1点）で位置・角度を補正します...")
@@ -114,7 +122,7 @@ def calibrate_at_corner(
     # --- 1. 正面の辺 1点目 (p1) ---
     if abs(angle_error(front_heading, state.heading_deg)) > 1.5:
         motion.rotate_to(front_heading)
-    p1 = _adjust_sensor_offset(motion.probe(front_heading), front_heading, sensor_delta)
+    p1 = _adjust_sensor_offset(probe(front_heading), front_heading, sensor_delta)
     _wait_still(read_mapped, 0.20)
 
     # 少し後退して右（机の内側方向）へ70mmずれ、正面の辺 2点目 (p2) を測る
@@ -122,7 +130,7 @@ def calibrate_at_corner(
     motion.rotate_to(right_heading)
     motion.move(right_heading, FRONT_LATERAL_STEP_MM, position_tolerance=3.0)
     motion.rotate_to(front_heading)
-    p2 = _adjust_sensor_offset(motion.probe(front_heading), front_heading, sensor_delta)
+    p2 = _adjust_sensor_offset(probe(front_heading), front_heading, sensor_delta)
     _wait_still(read_mapped, 0.25)
 
     # --- 2. p2→p1 の向きから角度ズレ (d_rot) を計算して補正 ---
@@ -164,7 +172,7 @@ def calibrate_at_corner(
 
     # --- 4. 左側の辺 (v = v_max) を検知して v 方向のズレを補正 ---
     motion.rotate_to(left_heading)
-    left_edge = _adjust_sensor_offset(motion.probe(left_heading), left_heading, sensor_delta)
+    left_edge = _adjust_sensor_offset(probe(left_heading), left_heading, sensor_delta)
     _wait_still(read_mapped, 0.25)
     _, v_meas = rotate_point(left_edge, -front_heading)
     dv = corner.left_edge_mm - v_meas

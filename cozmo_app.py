@@ -2,11 +2,6 @@
 
 from functools import partial
 
-from algorithm.mapped_driving import (
-    MIN_SENSOR_CLEARANCE_MM,
-    TURN_MARGIN_MM,
-)
-from algorithm.mapping.corner_calibration import corner_start_poses
 from algorithm.mapping.drive_map import DriveMap
 from data.roaming_map_files import MAP_DIRECTORY, list_records
 
@@ -103,55 +98,56 @@ def _choose_number(prompt, choices):
 
 
 def _start_mode(robot, *, mode, drive_map):
-    from algorithm.mapping.table_measurement import MeasurementMap, measure_table
+    from telecommunication.config import TELECOM_CONFIG
+
+    if mode == 1:
+        from algorithm.mapping.map_view import show_measurement_map
+        from algorithm.mapping.table_measurement import MeasurementMap, measure_table
+        from telecommunication.session import EncounterCommSession
+
+        map_data = MeasurementMap()
+        with EncounterCommSession(
+            robot, config=TELECOM_CONFIG, map_data=map_data, track_camera=False
+        ):
+            show_measurement_map(map_data, partial(measure_table, robot, map_data))
+        return
+
+    from algorithm.mapped_driving import MIN_SENSOR_CLEARANCE_MM, TURN_MARGIN_MM
+    from algorithm.mapping.corner_calibration import corner_start_poses
     from algorithm.virtual_pheromones.pheromone_field import PheromoneField
     from algorithm.virtual_pheromones.pheromone_navigation import (
         drive_with_pheromones,
     )
     from camera.camera_movie import show_camera
     from camera.pawn_detection import PawnCamera
-    from telecommunication.config import TELECOM_CONFIG
 
-    pawn_camera = None
-    pheromone_field = None
-    start_corners = ()
+    read_calibration = getattr(robot, "read_camera_calibration", None)
+    if read_calibration is not None:
+        read_calibration(timeout=2.0)
 
-    if mode == 1:
-        map_data = MeasurementMap()
-        drive = partial(measure_table, map_data=map_data)
-    else:
-        read_calibration = getattr(robot, "read_camera_calibration", None)
-        if read_calibration is not None:
-            read_calibration(timeout=2.0)
-
-        map_data = drive_map
-        pawn_camera = PawnCamera()
-        inset = (
-            MIN_SENSOR_CLEARANCE_MM
-            + drive_map.sensor_forward_mm
-            + TURN_MARGIN_MM
-        )
-        start_corners = corner_start_poses(drive_map.table, inset)
-        pheromone_field = PheromoneField(
-            table=drive_map.table,
-            inset_mm=inset,
-            cell_size_mm=TELECOM_CONFIG.pheromone_cell_mm,
-            start_mm=None,
-            load_existing=TELECOM_CONFIG.load_saved_pheromone,
-        )
-        drive = partial(
-            drive_with_pheromones,
-            drive_map=drive_map,
-            pheromone_field=pheromone_field,
-            pawn_camera=pawn_camera,
-        )
+    pawn_camera = PawnCamera()
+    inset = MIN_SENSOR_CLEARANCE_MM + drive_map.sensor_forward_mm + TURN_MARGIN_MM
+    start_corners = corner_start_poses(drive_map.table, inset)
+    pheromone_field = PheromoneField(
+        table=drive_map.table,
+        inset_mm=inset,
+        cell_size_mm=TELECOM_CONFIG.pheromone_cell_mm,
+        start_mm=None,
+        load_existing=TELECOM_CONFIG.load_saved_pheromone,
+    )
+    drive = partial(
+        drive_with_pheromones,
+        drive_map=drive_map,
+        pheromone_field=pheromone_field,
+        pawn_camera=pawn_camera,
+    )
 
     show_camera(
         robot,
         drive=drive,
         show_map=True,
         telecom_config=TELECOM_CONFIG,
-        map_data=map_data,
+        map_data=drive_map,
         pawn_camera=pawn_camera,
         pheromone_field=pheromone_field,
         start_corners=start_corners,

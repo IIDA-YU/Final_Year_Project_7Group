@@ -1,6 +1,6 @@
 """6点計測中の端探索、走行方向の補正、定角度旋回を行う。"""
 
-from math import atan2, degrees, dist
+from math import atan2, degrees, dist, inf
 from time import monotonic
 
 from algorithm.mapping.drive_limits import heading_vector
@@ -17,8 +17,6 @@ TRAVEL_LOOKAHEAD_MM = 45.0 / 0.22
 COMMAND_INTERVAL_SECONDS = 0.06
 HEADING_GAIN = 1.2
 MAX_HEADING_ERROR_DEG = 18.0
-MAX_SCAN_MM = 950.0
-MAX_SCAN_SECONDS = 65.0
 MAX_SCAN_CROSS_MM = 25.0
 MAX_DETECTION_HEADING_ERROR_DEG = 6.0
 MAX_BRACKET_MM = 15.0
@@ -34,24 +32,32 @@ TURN_TIMEOUT_SECONDS = 60.0
 
 
 class MeasurementMotion:
-    def __init__(self, robot, read):
+    def __init__(
+        self, robot, read, *,
+        travel_speed=TRAVEL_SPEED,
+        travel_slow_zone_mm=TRAVEL_SLOW_ZONE_MM,
+        turn_speed=TURN_SPEED,
+    ):
         self.robot = robot
         self.read = read
+        self._travel_speed = travel_speed
+        self._travel_slow_zone_mm = travel_slow_zone_mm
+        self._turn_speed = turn_speed
         self._next_command = 0.0
         self._reverse_track_first = True
 
-    def probe(self, heading):
+    def probe(self, heading, *, max_distance_mm=inf, timeout_seconds=inf):
         """端の検知直前と直後の中間姿勢から、センサーの位置を求める。"""
         state = start = self.read()
         self._require_clear(start)
         self._require_heading(start, heading)
-        deadline = monotonic() + MAX_SCAN_SECONDS
+        deadline = monotonic() + timeout_seconds
         try:
             while True:
                 travel, cross = position_on_axis(state.position, start.position, heading)
-                if not -10.0 <= travel <= MAX_SCAN_MM or monotonic() >= deadline:
+                if travel > max_distance_mm or monotonic() >= deadline:
                     raise RuntimeError("段差探索の距離または時間の上限に達しました。")
-                if abs(cross) > MAX_SCAN_CROSS_MM:
+                if travel < -10.0 or abs(cross) > MAX_SCAN_CROSS_MM:
                     raise RuntimeError("段差探索中に進行ラインから外れました。")
                 self._steer(state, heading, APPROACH_SPEED)
                 previous = state
@@ -63,7 +69,7 @@ class MeasurementMotion:
 
         self._require_heading(state, heading, MAX_DETECTION_HEADING_ERROR_DEG)
         travel, cross = position_on_axis(state.position, start.position, heading)
-        if not 0.0 <= travel <= MAX_SCAN_MM or abs(cross) > MAX_SCAN_CROSS_MM:
+        if not 0.0 <= travel <= max_distance_mm or abs(cross) > MAX_SCAN_CROSS_MM:
             raise RuntimeError("段差検知時の位置が探索範囲の外にあります。")
         return _interpolate_edge(previous, state)
 
@@ -79,7 +85,7 @@ class MeasurementMotion:
         overrun = 25.0 if reverse else 35.0
         max_bias = 3.0 if reverse else 9.0
         lookahead = 130.0 if reverse else TRAVEL_LOOKAHEAD_MM
-        deadline = monotonic() + max(8.0, 5.0 + 3.0 * distance / TRAVEL_SPEED)
+        deadline = monotonic() + max(8.0, 5.0 + 3.0 * distance / self._travel_speed)
 
         try:
             while True:
@@ -101,7 +107,7 @@ class MeasurementMotion:
                     raise RuntimeError("指定した距離の移動が時間切れになりました。")
 
                 # 目標手前で減速してブレーキ時の行き過ぎを抑える。
-                speed = TRAVEL_SLOW_SPEED if remaining <= TRAVEL_SLOW_ZONE_MM else TRAVEL_SPEED
+                speed = TRAVEL_SLOW_SPEED if remaining <= self._travel_slow_zone_mm else self._travel_speed
                 bias = _clamp(degrees(atan2(-direction * cross, lookahead)), max_bias)
                 self._steer(state, heading + bias, direction * speed)
                 state = self.read()
@@ -128,7 +134,7 @@ class MeasurementMotion:
 
         deadline = monotonic() + TURN_TIMEOUT_SECONDS
         initial_direction = 1 if error > 0 else -1
-        self._turn_phase(target, min(deadline, monotonic() + 35.0), TURN_SPEED,
+        self._turn_phase(target, min(deadline, monotonic() + 35.0), self._turn_speed,
                          TURN_SLOW_SPEED, 18.0, 1.2, initial_direction)
         retry_stop_heading = None
         while monotonic() < deadline:

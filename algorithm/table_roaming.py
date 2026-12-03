@@ -27,7 +27,7 @@ TURN_ANGLES = (125, 90, 180, 135, 150, 60, 75, 45)
 
 
 class _StopRequested(Exception):
-    """カメラ画面を閉じたときに走行ループを抜ける。"""
+    """画面を閉じたときに走行ループを抜ける。"""
 
 
 def roam_table(robot):
@@ -36,10 +36,10 @@ def roam_table(robot):
 
 
 @contextmanager
-def drive_in_background(robot, drive):
-    """カメラ表示中は別スレッドで走行し、画面を閉じると終了する。"""
+def drive_in_background(robot, drive, *, on_error=None):
+    """別スレッドで走行し、コンテキストを抜けると停止する。"""
     stop_requested = Event()
-    worker = Thread(target=_drive, args=(robot, stop_requested, drive))
+    worker = Thread(target=_drive, args=(robot, stop_requested, drive, on_error))
     worker.start()
     try:
         yield
@@ -48,7 +48,7 @@ def drive_in_background(robot, drive):
         worker.join()
 
 
-def _drive(robot, stop_requested, drive):
+def _drive(robot, stop_requested, drive, on_error=None):
     try:
         robot.stop_all_motors()
         with StepDetector(robot) as detector:
@@ -78,6 +78,8 @@ def _drive(robot, stop_requested, drive):
     except Exception as exc:
         if not stop_requested.is_set():
             print(f"机上走行を終了しました。{exc}", file=sys.stderr)
+            if on_error is not None:
+                on_error()
 
 
 def _drive_straight_until_cliff(robot, read, state):
