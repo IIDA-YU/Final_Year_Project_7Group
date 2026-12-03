@@ -592,8 +592,12 @@ def _deliver_cube(robot, read, drive_map, inset, goal, carry_height):
         current = read()
         if not _carry_pose_is_clear(table, inset, current.position, current.heading_deg):
             raise RuntimeError("運搬中に機体またはキューブが机の端に近づきすぎました。")
-        if robot.lift_position.height.mm < carry_height - 2 * LIFT_TOLERANCE_MM:
-            raise RuntimeError("運搬中にリフトの高さが下がったため停止しました。")
+        current_lift = robot.lift_position.height.mm
+        if current_lift < carry_height - 38.0:
+            raise RuntimeError(
+                "運搬中にリフトの高さが下がったため停止しました。"
+                f" (現在={current_lift:.1f}mm / 基準={carry_height:.1f}mm)"
+            )
         return current
 
     state = read_carrying()

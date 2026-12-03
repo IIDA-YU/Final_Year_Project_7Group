@@ -10,7 +10,7 @@ from pycozmo.protocol_encoder import EnableStopOnCliff
 from pycozmo.robot import RobotStatusFlag
 
 
-STATE_TIMEOUT_SECONDS = 0.35
+STATE_TIMEOUT_SECONDS = 1.0  # 状態更新が途絶えたときに例外を出すまでの秒数
 UNSAFE_STATUS = (
     RobotStatusFlag.IS_PICKED_UP
     | RobotStatusFlag.IS_FALLING

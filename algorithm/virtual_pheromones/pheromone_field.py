@@ -1,4 +1,4 @@
-"""学習マップ上で仮想フェロモン（最短経路・揮発・P2P共有）を管理する。"""
+"""学習マップ上で仮想フェロモン（最短経路・揮発・P2P共有・キューブ回収分担）を管理する。"""
 
 import json
 import math
@@ -12,10 +12,13 @@ MAX_PHEROMONE = 100.0
 MIN_PHEROMONE = 0.05
 DEFAULT_OBSTACLE_RADIUS_MM = 38.0
 GOAL_MATCH_TOLERANCE_MM = 100.0
+SHARED_CUBE_TTL_SEC = 90.0
+SHARED_CUBE_MERGE_MM = 100.0
+GOAL_CUBE_IGNORE_MM = 140.0
 
 
 class PheromoneField:
-    """2Dグリッド上でスタート↔ゴール間の最短経路フェロモンを管理する。"""
+    """2Dグリッド上でスタート↔ゴール間の最短経路フェロモンと共有キューブを管理する。"""
 
     def __init__(
         self,
@@ -50,8 +53,165 @@ class PheromoneField:
         self._resume_requested = False
         self._last_evaporate_time = time.monotonic()
 
+        # 複数台でのキューブ回収分担用ステート
+        self._robot_id = ""
+        self._is_idle = False
+        self._robot_pos = None
+        self._active_target_cube = None
+        self._local_failed_cubes = ()
+        self._shared_cubes = []      # [((x, y), expire_at)] 未回収の共有キューブ
+        self._assigned_cube = None   # 他機体から引き受けた回収対象座標 (x, y)
+        self._conflict_yield_cube = None
+        self._dispatch_cb = None
+
         if load_existing:
             self.load_json()
+
+    # ---------------------------------------------------------
+    # 協調回収コールバック・自機状態管理
+    # ---------------------------------------------------------
+    def set_robot_id(self, robot_id):
+        with self._lock:
+            self._robot_id = str(robot_id or "")
+
+    def set_dispatch_callback(self, callback):
+        with self._lock:
+            self._dispatch_cb = callback
+
+    def set_worker_state(
+        self,
+        *,
+        is_idle,
+        pos=None,
+        active_cube=None,
+        failed_cubes=(),
+    ):
+        with self._lock:
+            self._is_idle = bool(is_idle) and (self._assigned_cube is None)
+            if pos is not None:
+                self._robot_pos = (float(pos[0]), float(pos[1]))
+            if active_cube is not None:
+                self._active_target_cube = (float(active_cube[0]), float(active_cube[1]))
+            elif self._assigned_cube is None:
+                self._active_target_cube = None
+            self._local_failed_cubes = tuple(
+                (float(p[0]), float(p[1])) for p in failed_cubes
+            )
+
+    def _prune_shared_cubes_locked(self, now):
+        self._shared_cubes = [
+            (pt, exp) for pt, exp in self._shared_cubes if now < exp
+        ]
+
+    def has_pending_cubes(self):
+        now = time.monotonic()
+        with self._lock:
+            self._prune_shared_cubes_locked(now)
+            return bool(self._shared_cubes)
+
+    def request_dispatch(self, *, force=False):
+        with self._lock:
+            cb = self._dispatch_cb
+            has_pending = bool(self._shared_cubes)
+        if has_pending and callable(cb):
+            cb(force=force)
+
+    def report_extra_cubes(self, points, *, dispatch=True):
+        """
+        自機が今すぐ取れない余剰キューブを共有リストへ登録し、必要なら空きCozmoへ通知する。
+        戻り値: 新規登録されたキューブ数
+        """
+        if not points:
+            return 0
+        now = time.monotonic()
+        added = 0
+        cb = None
+
+        with self._lock:
+            self._prune_shared_cubes_locked(now)
+            for raw in points:
+                pt = (float(raw[0]), float(raw[1]))
+                if not self.is_inside_drive_area(pt, allow_near_edge=True):
+                    continue
+                if (
+                    self._goal_mm is not None
+                    and math.hypot(pt[0] - self._goal_mm[0], pt[1] - self._goal_mm[1])
+                    <= GOAL_CUBE_IGNORE_MM
+                ):
+                    continue
+                if (
+                    self._active_target_cube is not None
+                    and math.hypot(
+                        pt[0] - self._active_target_cube[0],
+                        pt[1] - self._active_target_cube[1],
+                    )
+                    <= SHARED_CUBE_MERGE_MM
+                ):
+                    continue
+
+                matched_idx = None
+                for idx, (known, _) in enumerate(self._shared_cubes):
+                    if math.hypot(pt[0] - known[0], pt[1] - known[1]) <= SHARED_CUBE_MERGE_MM:
+                        matched_idx = idx
+                        break
+
+                if matched_idx is not None:
+                    self._shared_cubes[matched_idx] = (pt, now + SHARED_CUBE_TTL_SEC)
+                else:
+                    self._shared_cubes.append((pt, now + SHARED_CUBE_TTL_SEC))
+                    added += 1
+            if dispatch and self._shared_cubes:
+                cb = self._dispatch_cb
+
+        if added > 0:
+            if dispatch:
+                print(f"📢 余剰キューブ {added}個 を空きCozmoへ共有します。")
+            else:
+                print(f"📌 運搬中に余剰キューブ {added}個 を記憶しました（設置後に共有）。")
+        if callable(cb):
+            cb(force=(added > 0))
+        return added
+
+    def remove_shared_cube_near(self, point, radius_mm=SHARED_CUBE_MERGE_MM + 15.0):
+        if point is None:
+            return
+        px, py = float(point[0]), float(point[1])
+        with self._lock:
+            self._shared_cubes = [
+                (pt, exp)
+                for pt, exp in self._shared_cubes
+                if math.hypot(pt[0] - px, pt[1] - py) > radius_mm
+            ]
+            if (
+                self._assigned_cube is not None
+                and math.hypot(self._assigned_cube[0] - px, self._assigned_cube[1] - py)
+                <= radius_mm
+            ):
+                self._assigned_cube = None
+
+    def claim_delegated_cube(self):
+        """他機体から引き受けた回収依頼があれば取り出して返す。"""
+        with self._lock:
+            cube = self._assigned_cube
+            self._assigned_cube = None
+            if cube is not None:
+                self._active_target_cube = cube
+                self._is_idle = False
+            return cube
+
+    def consume_conflict_yield(self, active_pickup):
+        """同じキューブを他機体（優先ID）が担当していた場合 True を返す。"""
+        if active_pickup is None:
+            return False
+        with self._lock:
+            conflict = self._conflict_yield_cube
+            self._conflict_yield_cube = None
+            if conflict is None:
+                return False
+            return (
+                math.hypot(conflict[0] - active_pickup[0], conflict[1] - active_pickup[1])
+                <= SHARED_CUBE_MERGE_MM
+            )
 
     # ---------------------------------------------------------
     # 座標変換・安全領域チェック・スタート/ゴール管理・停止/再開要求
@@ -83,6 +243,7 @@ class PheromoneField:
         with self._lock:
             self._return_home_requested = True
             self._resume_requested = False
+            self._is_idle = False
         print("🏠 初期位置（角）へ戻り、3点タッチ位置・角度補正を行って停止します。")
 
     def is_return_home_requested(self):
@@ -135,6 +296,8 @@ class PheromoneField:
             self._blocked.clear()
             self._best_length_mm = None
             self._best_path_cells = []
+            self._shared_cubes.clear()
+            self._assigned_cube = None
         print("🧹 フェロモンマップを初期化しました。")
 
     # ---------------------------------------------------------
@@ -292,13 +455,17 @@ class PheromoneField:
     # 相互通信用（Bluetooth / TCP の extra 領域）
     # ---------------------------------------------------------
     def export_packet_data(self, pawns=(), max_cells=80):
-        """高濃度フェロモン・最短経路・確定ポーン座標を通信用辞書へ出力する。"""
+        """高濃度フェロモン・最短経路・確定ポーン・共有キューブを通信用辞書へ出力する。"""
+        now = time.monotonic()
         with self._lock:
-            self._evaporate_locked()
+            self._evaporate_locked(now)
+            self._prune_shared_cubes_locked(now)
             goal_layer = self._layers.get("goal", {})
             top_cells = sorted(
                 goal_layer.items(), key=lambda item: item[1], reverse=True
             )[:max_cells]
+
+            claimed = self._assigned_cube or self._active_target_cube
 
             return {
                 "type": "pheromone_sync",
@@ -321,11 +488,21 @@ class PheromoneField:
                 ],
                 "best_path": [[gx, gy] for gx, gy in self._best_path_cells[:80]],
                 "pawns": [[round(p[0], 1), round(p[1], 1)] for p in pawns],
+                "idle": self._is_idle,
+                "pending_cubes": [
+                    [round(pt[0], 1), round(pt[1], 1)]
+                    for pt, _ in self._shared_cubes[:8]
+                ],
+                "claimed_cube": (
+                    [round(claimed[0], 1), round(claimed[1], 1)]
+                    if claimed is not None
+                    else None
+                ),
             }
 
     def merge_packet_data(self, extra_data, sender_id="Peer"):
         """
-        相手機体から受信したフェロモン情報を統合する。
+        相手機体から受信したフェロモン・ポーン・キューブ回収分担情報を統合する。
         戻り値: (統合セル数, 受信したポーン座標のリスト)
         """
         if not isinstance(extra_data, dict):
@@ -338,6 +515,8 @@ class PheromoneField:
         peer_best_path = extra_data.get("best_path", [])
         peer_goal = extra_data.get("goal")
         raw_pawns = extra_data.get("pawns", [])
+        raw_pending_cubes = extra_data.get("pending_cubes", [])
+        raw_claimed_cube = extra_data.get("claimed_cube")
 
         peer_pawns = []
         for item in raw_pawns:
@@ -349,9 +528,14 @@ class PheromoneField:
         merged_count = 0
         improved_best = False
         skipped_by_goal = False
+        accepted_cube = None
+        peer_took_cube = None
+        yielded_cube = None
+        now = time.monotonic()
 
         with self._lock:
-            self._evaporate_locked()
+            self._evaporate_locked(now)
+            self._prune_shared_cubes_locked(now)
 
             if isinstance(peer_goal, list) and len(peer_goal) == 2:
                 candidate_goal = (float(peer_goal[0]), float(peer_goal[1]))
@@ -366,6 +550,81 @@ class PheromoneField:
                     > GOAL_MATCH_TOLERANCE_MM
                 ):
                     skipped_by_goal = True
+
+            # 1. 相手が担当中のキューブを自機の未割当リストから除外（＋同時競合時はID優先で譲る）
+            if isinstance(raw_claimed_cube, list) and len(raw_claimed_cube) == 2:
+                cx, cy = float(raw_claimed_cube[0]), float(raw_claimed_cube[1])
+                before_len = len(self._shared_cubes)
+                self._shared_cubes = [
+                    (pt, exp)
+                    for pt, exp in self._shared_cubes
+                    if math.hypot(pt[0] - cx, pt[1] - cy) > SHARED_CUBE_MERGE_MM
+                ]
+                if len(self._shared_cubes) < before_len:
+                    peer_took_cube = (cx, cy)
+
+                if (
+                    self._active_target_cube is not None
+                    and math.hypot(
+                        self._active_target_cube[0] - cx,
+                        self._active_target_cube[1] - cy,
+                    )
+                    <= SHARED_CUBE_MERGE_MM
+                    and self._robot_id
+                    and str(sender_id) < self._robot_id
+                ):
+                    self._conflict_yield_cube = self._active_target_cube
+                    yielded_cube = self._active_target_cube
+
+            # 2. 相手から余剰キューブが共有され、自機が空いていれば回収を引き受ける
+            if (
+                not skipped_by_goal
+                and self._is_idle
+                and self._assigned_cube is None
+                and self._goal_mm is not None
+                and isinstance(raw_pending_cubes, list)
+                and raw_pending_cubes
+            ):
+                candidates = []
+                for item in raw_pending_cubes:
+                    if not isinstance(item, list) or len(item) != 2:
+                        continue
+                    pt = (float(item[0]), float(item[1]))
+                    if not self.is_inside_drive_area(pt, allow_near_edge=True):
+                        continue
+                    if (
+                        math.hypot(pt[0] - self._goal_mm[0], pt[1] - self._goal_mm[1])
+                        <= GOAL_CUBE_IGNORE_MM
+                    ):
+                        continue
+                    if any(
+                        math.hypot(pt[0] - fp[0], pt[1] - fp[1]) <= SHARED_CUBE_MERGE_MM
+                        for fp in self._local_failed_cubes
+                    ):
+                        continue
+                    candidates.append(pt)
+
+                if candidates:
+                    if self._robot_pos is not None:
+                        accepted_cube = min(
+                            candidates,
+                            key=lambda p: math.hypot(
+                                p[0] - self._robot_pos[0], p[1] - self._robot_pos[1]
+                            ),
+                        )
+                    else:
+                        accepted_cube = candidates[0]
+                    self._assigned_cube = accepted_cube
+                    self._active_target_cube = accepted_cube
+                    self._is_idle = False
+                    self._shared_cubes = [
+                        (pt, exp)
+                        for pt, exp in self._shared_cubes
+                        if math.hypot(
+                            pt[0] - accepted_cube[0], pt[1] - accepted_cube[1]
+                        )
+                        > SHARED_CUBE_MERGE_MM
+                    ]
 
             if not skipped_by_goal:
                 peer_is_shorter = (
@@ -407,6 +666,21 @@ class PheromoneField:
                         if isinstance(p, list) and len(p) == 2
                     ]
                     improved_best = True
+
+        if accepted_cube is not None:
+            print(
+                f"📨 [{sender_id}] からキューブ回収を引き受けました: "
+                f"X={accepted_cube[0]:.0f}mm, Y={accepted_cube[1]:.0f}mm"
+            )
+        if peer_took_cube is not None:
+            print(
+                f"🤝 [{sender_id}] が共有キューブ "
+                f"(X={peer_took_cube[0]:.0f}mm, Y={peer_took_cube[1]:.0f}mm) を引き受けました。"
+            )
+        if yielded_cube is not None:
+            print(
+                f"↪️ [{sender_id}] と同じキューブを狙っていたため譲ります。"
+            )
 
         if skipped_by_goal:
             print(

@@ -18,14 +18,17 @@ class TelecomConfig:
     periodic_interval_sec: float = 0.2
 
     # ArUco距離推定・すれ違い判定パラメータ
-    marker_real_size_mm: float = 30.0
+    marker_real_size_mm: float = 20.0
     focal_length_px: float = 235.0
     encounter_dist_max_mm: float = 450.0
     cooldown_sec: float = 4.0
 
-    # フェロモン設定
+    # フェロモン・協調回収設定
     pheromone_cell_mm: float = 40.0
     load_saved_pheromone: bool = False  # Trueにすると前回保存のフェロモンを引き継ぐ
+    # True: 2個目以降のキューブ発見時に空きCozmoへ即Bluetooth/TCP通知する
+    # False: ArUcoマーカーですれ違ったタイミングのみキューブ座標を共有する
+    instant_cube_dispatch: bool = True
 
 
 # ---------------------------------------------------------
@@ -38,11 +41,9 @@ TELECOM_CONFIG = TelecomConfig(
     target_addr_dict={
         1: "98:59:7A:E2:CA:79",
         2: "98:59:7A:E3:45:85",
-        3: "192.168.1.12",
-        4: "192.168.1.13",
-        5: "192.168.1.14",
     },
     periodic_target_addr=None,
     pheromone_cell_mm=40.0,
     load_saved_pheromone=False,
+    instant_cube_dispatch=True,
 )

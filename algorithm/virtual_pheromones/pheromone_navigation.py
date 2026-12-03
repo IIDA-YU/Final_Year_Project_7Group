@@ -1,7 +1,7 @@
-"""自律探索でPower Cubeを発見・回収し、仮想フェロモンとポーン回避でGoalへ運び続ける統合制御。"""
+"""自律探索でPower Cubeを発見・回収し、余剰キューブを避けながら空きCozmoへ即共有してGoalへ運ぶ統合制御。"""
 
 from dataclasses import replace
-from math import atan2, cos, degrees, dist, radians, sin
+from math import atan2, ceil, cos, degrees, dist, hypot, radians, sin
 import random
 from time import monotonic
 
@@ -10,6 +10,7 @@ from pycozmo.robot import MAX_LIFT_HEIGHT, MIN_LIFT_HEIGHT
 from algorithm.mapped_driving import (
     CARRY_EDGE_MARGIN_MM,
     CARRY_OFFSET_MM,
+    CLOSE_CUBE_EDGE_MARGIN_PX,
     LIFT_TOLERANCE_MM,
     MIN_PROGRESS_MM,
     MIN_SENSOR_CLEARANCE_MM,
@@ -34,9 +35,10 @@ from algorithm.pawn_avoidance import (
     FRONT_MM,
     HALF_WIDTH_MM,
     PAWN_CLEARANCE_MM,
+    REAR_MM,
+    TURN_CENTER_BACK_MM,
     blocking_pawn,
     pawn_clearance,
-    turn_clears_pawns,
 )
 from algorithm.pawn_confirmation import PawnConfirmation
 from algorithm.table_roaming import (
@@ -63,7 +65,7 @@ PICKUP_APPROACH_SPEED_MMPS = 26.0
 PICKUP_APPROACH_STEP_MM = 28.0
 CARRY_FORWARD_SPEED_MMPS = 32.0
 ESCAPE_SPEED_MMPS = 28.0
-ESCAPE_DISTANCE_MM = 50.0
+ESCAPE_DISTANCE_MM = 55.0
 ESCAPE_TIMEOUT_SECONDS = 3.0
 MAX_CONSECUTIVE_ESCAPES = 4
 STEP_DISTANCE_MM = 48.0
@@ -89,20 +91,32 @@ SCAN_EDGE_SKIP_MM = 135.0  # 机の外側すぐそばを向いている角度は
 # 運搬中はリフトを最上部へ上げ、ヘッドを下げてキューブの下から前方を覗く
 CARRY_HEAD_ANGLE_RAD = radians(-18.0)
 CARRY_LIFT_RAISE_TIMEOUT_SEC = 1.8
+CARRY_LIFT_HOLD_INTERVAL_SEC = 0.5
+CARRY_LIFT_REHOLD_DIFF_MM = 3.0
+CARRY_LIFT_DROP_TOLERANCE_MM = 38.0
 
-# 「普段避ける距離」＞「緊急退避距離」に分離して退避ループ暴発を防ぐ
-CARRY_PAWN_PLAN_EXTRA_MM = 25.0
-CARRY_PAWN_CLOSE_EXTRA_MM = 12.0
-CUBE_AVOID_CLEARANCE_MM = 45.0
-CUBE_CLOSE_CLEARANCE_MM = 28.0
+# 運搬中の実サイズ（保持キューブの角の突き出し込み）と、キューブ自体の半径を見込んだ回避距離
+CARRY_FRONT_MM = 86.0
+CARRY_HALF_WIDTH_MM = 35.0
+CUBE_AVOID_CLEARANCE_MM = 56.0
+CUBE_CLOSE_CLEARANCE_MM = 38.0
+CARRY_CUBE_CLOSE_EXTRA_MM = 8.0  # 運搬中は 46mm 未満で退避（空荷時は 38mm 未満で退避）
 
-# 遠距離Cubeも積極的に拾いに行く（奥行き誤差は接近しながら毎ステップ補正する）
+# 遠距離Cube検知・複数Cube回避＆協調分担パラメータ
 MAX_CUBE_DETECT_DIST_MM = 850.0
 CUBE_TABLE_OUTSIDE_TOLERANCE_MM = 80.0
+DISTINCT_CUBE_MIN_DIST_MM = 95.0    # 同一キューブの二重枠を別個体と誤認しない最小間隔
+EXTRA_CUBE_SEP_FROM_TARGET_MM = 110.0
+EXTRA_CUBE_CONFIRM_WINDOW_SEC = 1.5
+CARRY_CUBE_MIN_DIST_MM = 110.0      # 運搬中でも近距離の2個目を見逃さない下限距離
+CARRY_CUBE_MAX_DIST_MM = 650.0
+CARRY_CUBE_MAX_HEIGHT_RATIO = 0.45  # 近距離の2個目を除外せず、極端な密着枠だけ弾く
+CARRY_CUBE_MIN_TOP_RATIO = 0.02     # 上端見切れ（保持キューブの誤検知）だけ弾く
+CARRY_CUBE_MAX_ASPECT_RATIO = 2.4   # 保持キューブ底辺の横長誤検知を弾く
 GOAL_CUBE_IGNORE_RADIUS_MM = 140.0
 FAILED_CUBE_IGNORE_RADIUS_MM = 90.0
 FAILED_CUBE_COOLDOWN_SEC = 60.0
-AVOID_CUBE_TTL_SEC = 20.0
+AVOID_CUBE_TTL_SEC = 120.0          # 1個目の持ち上げ〜運搬中に2個目の記憶が消えない長さ
 DELIVERED_CUBE_AVOID_TTL_SEC = 180.0
 POST_DELIVERY_COOLDOWN_SEC = 3.0
 SPOT_CONFIRM_TIMEOUT_SEC = 0.85
@@ -129,6 +143,7 @@ def drive_with_pheromones(robot, drive_map, pheromone_field, *, pawn_camera=None
             drive_map.set_status("Stopped. See terminal for details")
             raise
         finally:
+            pheromone_field.set_worker_state(is_idle=False, active_cube=None)
             drive_map.pause()
 
     return drive_in_background(robot, drive)
@@ -154,6 +169,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
     confirmation = PawnConfirmation()
     carrying = False
     carry_height = None
+    last_lift_hold_at = 0.0
 
     def stop_wheels():
         if carrying:
@@ -212,7 +228,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
         return replace(state, position=position, heading_deg=heading)
 
     def read_for_cube(*, check_pawns=True):
-        """キューブ探索・持ち上げ・精密設置中の状態読み取り（確定済みポーンへの衝突も監視）。"""
+        """キューブ探索・持ち上げ・精密設置中の状態読み取り（ポーンと別キューブへの接触も監視）。"""
         state = read()
         if not initialized:
             _init_from_state(state)
@@ -239,6 +255,16 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     raise RuntimeError(
                         "キューブ接近中にポーンへ近づきすぎたため一時中断します。"
                     )
+            for other_cube in current_avoid_cubes(ignore_near=active_pickup):
+                if (
+                    _obstacle_clearance(
+                        position, heading, other_cube, carrying=False
+                    )
+                    <= CUBE_CLOSE_CLEARANCE_MM - 2.0
+                ):
+                    raise RuntimeError(
+                        "キューブ接近中に別のキューブへ近づきすぎたため一時中断します。"
+                    )
         return replace(state, position=position, heading_deg=heading)
 
     def flush_vision_after_special_action(
@@ -262,22 +288,25 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
 
     def prepare_carry_posture(cur_state, picked_height):
         """運搬時の視界確保のためリフトを最上部へ上げ直し、ヘッドを下向きにする。"""
+        nonlocal last_lift_hold_at
         robot.set_lift_height(MAX_LIFT_HEIGHT.mm)
         deadline = monotonic() + CARRY_LIFT_RAISE_TIMEOUT_SEC
         while monotonic() < deadline:
             cur_state = read_for_cube(check_pawns=False)
             if abs(robot.lift_position.height.mm - MAX_LIFT_HEIGHT.mm) <= LIFT_TOLERANCE_MM:
                 break
-        final_height = max(
-            picked_height, min(MAX_LIFT_HEIGHT.mm, robot.lift_position.height.mm)
-        )
         flush_vision_after_special_action(
             restore_pawn_head=False, head_angle_rad=CARRY_HEAD_ANGLE_RAD
         )
+        settle_until = monotonic() + 0.25
+        while monotonic() < settle_until:
+            cur_state = read_for_cube(check_pawns=False)
+        final_height = min(MAX_LIFT_HEIGHT.mm, robot.lift_position.height.mm)
+        last_lift_hold_at = monotonic()
         return cur_state, final_height
 
     def read_aligned():
-        nonlocal vision_enabled, last_frame
+        nonlocal vision_enabled, last_frame, last_lift_hold_at
         state = read()
         if not initialized:
             _init_from_state(state)
@@ -301,8 +330,19 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
         if carrying and carry_height is not None:
             if not _carry_pose_is_clear(table, inset, position, heading):
                 raise RuntimeError("運搬中に機体またはキューブが机の端に近づきすぎました。")
-            if robot.lift_position.height.mm < carry_height - 2 * LIFT_TOLERANCE_MM:
-                raise RuntimeError("運搬中にリフトの高さが下がったため停止しました。")
+            current_lift = robot.lift_position.height.mm
+            now_lift = monotonic()
+            if (
+                current_lift < carry_height - CARRY_LIFT_REHOLD_DIFF_MM
+                and now_lift - last_lift_hold_at >= CARRY_LIFT_HOLD_INTERVAL_SEC
+            ):
+                robot.set_lift_height(carry_height)
+                last_lift_hold_at = now_lift
+            if current_lift < carry_height - CARRY_LIFT_DROP_TOLERANCE_MM:
+                raise RuntimeError(
+                    "運搬中にリフトの高さが下がったため停止しました。"
+                    f" (現在={current_lift:.1f}mm / 基準={carry_height:.1f}mm)"
+                )
 
         pawns = drive_map.pawn_positions()
 
@@ -386,8 +426,9 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
     patrol_index = 0
     need_scan = True
     visited_roam_cells = []
-    failed_cubes = []  # [(point, expire_at)]
-    avoid_cubes = []   # [(point, expire_at)] 拾わないキューブへの突撃防止リスト
+    failed_cubes = []          # [(point, expire_at)]
+    avoid_cubes = []           # [(point, expire_at)] 2個目以降のキューブ回避リスト
+    extra_cube_sightings = []  # [(point, seen_at)] 走行中の2フレーム連続確認用
     deliveries_since_cal = 0
     cube_detect_resume_at = 0.0
     no_goal_log_at = 0.0
@@ -402,17 +443,41 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
     def prune_cube_lists(now):
         failed_cubes[:] = [(pt, exp) for pt, exp in failed_cubes if now < exp]
         avoid_cubes[:] = [(pt, exp) for pt, exp in avoid_cubes if now < exp]
+        extra_cube_sightings[:] = [
+            (pt, seen_at)
+            for pt, seen_at in extra_cube_sightings
+            if now - seen_at <= EXTRA_CUBE_CONFIRM_WINDOW_SEC
+        ]
+
+    def sync_worker_state(cur_state, *, returning_home_flag=False):
+        goal_ready = get_current_goal() is not None
+        is_idle = (
+            phase == "roam"
+            and not carrying
+            and not home_parked
+            and not returning_home_flag
+            and goal_ready
+        )
+        pheromone_field.set_worker_state(
+            is_idle=is_idle,
+            pos=cur_state.position,
+            active_cube=active_pickup if phase == "to_pickup" else None,
+            failed_cubes=[pt for pt, _ in failed_cubes],
+        )
 
     def register_avoid_cube(point, ttl=AVOID_CUBE_TTL_SEC):
         now = monotonic()
         prune_cube_lists(now)
         for i, (pt, _) in enumerate(avoid_cubes):
-            if dist(pt, point) <= 65.0:
+            if dist(pt, point) <= 75.0:
                 avoid_cubes[i] = (point, max(avoid_cubes[i][1], now + ttl))
-                return
+                return False
         avoid_cubes.append((point, now + ttl))
+        return True
 
-    def remove_avoid_cube_near(point, radius=75.0):
+    def remove_avoid_cube_near(point, radius=85.0):
+        if point is None:
+            return
         avoid_cubes[:] = [
             (pt, exp) for pt, exp in avoid_cubes if dist(pt, point) > radius
         ]
@@ -420,6 +485,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
     def mark_failed_cube(point):
         failed_cubes.append((point, monotonic() + FAILED_CUBE_COOLDOWN_SEC))
         register_avoid_cube(point, ttl=FAILED_CUBE_COOLDOWN_SEC)
+        pheromone_field.remove_shared_cube_near(point)
 
     def current_avoid_cubes(*, ignore_near=None):
         now = monotonic()
@@ -458,7 +524,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
         return False
 
     def detect_cubes_in_frame(cur_state, frame, *, only_free=True):
-        """フレーム内のPower Cube座標を近い順で返す（遠距離の微小はみ出しは机内へ補正）。"""
+        """フレーム内のPower Cube座標をクラスタリングし、近い順で返す。"""
         if frame is None or not frame.boxes:
             return []
         now = monotonic()
@@ -488,18 +554,111 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     for fpt, _ in failed_cubes
                 ):
                     continue
-            candidates.append((d, pt))
-        candidates.sort(key=lambda item: item[0])
-        return [pt for _, pt in candidates]
+            candidates.append(pt)
+
+        clustered = _cluster_cube_points(candidates, DISTINCT_CUBE_MIN_DIST_MM)
+        clustered.sort(key=lambda pt: dist(cur_state.position, pt))
+        return clustered
+
+    def detect_carry_extra_cubes(cur_state, frame):
+        """
+        運搬中に保持キューブの誤検知を避けつつ、前方に映った別キューブを返す。
+        戻り値: (座標確定した共有＆回避対象リスト, 至近距離で見切れた回避専用点リスト)
+        """
+        if frame is None or not frame.boxes:
+            return [], []
+        width, height = frame.size
+        goal_pt = get_current_goal()
+        filtered_boxes = []
+        clipped_avoid_pts = []
+
+        for x1, y1, x2, y2 in frame.boxes:
+            box_w = x2 - x1
+            box_h = y2 - y1
+            if box_h <= 0 or box_w <= 0:
+                continue
+            if y1 < height * CARRY_CUBE_MIN_TOP_RATIO:
+                continue
+            if (box_w / box_h) > CARRY_CUBE_MAX_ASPECT_RATIO:
+                continue
+
+            # 画面下端に見切れるほど近い2個目は _cube_positions で弾かれるため、前方仮障害物として拾う
+            if (
+                y2 >= height - CLOSE_CUBE_EDGE_MARGIN_PX
+                and y1 >= height * 0.25
+                and box_h < height * 0.65
+            ):
+                cx = (x1 + x2) / 2.0
+                if 0.15 * width <= cx <= 0.85 * width:
+                    lat = (0.5 - cx / width) * 120.0
+                    dx, dy = rotate_point((140.0, lat), cur_state.heading_deg)
+                    cand_pt = _clamp_inside_table(
+                        (cur_state.position[0] + dx, cur_state.position[1] + dy),
+                        table,
+                        margin=25.0,
+                    )
+                    if (
+                        goal_pt is None
+                        or dist(cand_pt, goal_pt) > GOAL_CUBE_IGNORE_RADIUS_MM
+                    ):
+                        clipped_avoid_pts.append(cand_pt)
+                continue
+
+            if box_h >= height * CARRY_CUBE_MAX_HEIGHT_RATIO:
+                continue
+            filtered_boxes.append((x1, y1, x2, y2))
+
+        candidates = []
+        if filtered_boxes:
+            for raw_pt in _cube_positions(
+                cur_state, width, height, filtered_boxes, frame.pitch_rad
+            ):
+                if min(table.clearances(raw_pt)) < -CUBE_TABLE_OUTSIDE_TOLERANCE_MM:
+                    continue
+                pt = _clamp_inside_table(raw_pt, table, margin=25.0)
+                d = dist(cur_state.position, pt)
+                if not (CARRY_CUBE_MIN_DIST_MM <= d <= CARRY_CUBE_MAX_DIST_MM):
+                    continue
+                if goal_pt is not None and dist(pt, goal_pt) <= GOAL_CUBE_IGNORE_RADIUS_MM:
+                    continue
+                candidates.append(pt)
+
+        clustered = _cluster_cube_points(candidates, DISTINCT_CUBE_MIN_DIST_MM)
+        clustered.sort(key=lambda pt: dist(cur_state.position, pt))
+        clipped_clustered = _cluster_cube_points(
+            clipped_avoid_pts, DISTINCT_CUBE_MIN_DIST_MM
+        )
+        return clustered, clipped_clustered
+
+    def confirm_and_share_extra_cubes(points, *, dispatch=True):
+        """走行中に見つけた別キューブを2フレーム連続確認してから空きCozmoへ共有する。"""
+        if not points:
+            return
+        now = monotonic()
+        prune_cube_lists(now)
+        confirmed = []
+        for pt in points:
+            matched = [
+                prev
+                for prev, _ in extra_cube_sightings
+                if dist(pt, prev) <= DISTINCT_CUBE_MIN_DIST_MM
+            ]
+            extra_cube_sightings.append((pt, now))
+            if matched:
+                avg_x = (pt[0] + matched[-1][0]) / 2.0
+                avg_y = (pt[1] + matched[-1][1]) / 2.0
+                confirmed.append((avg_x, avg_y))
+        if confirmed:
+            pheromone_field.report_extra_cubes(confirmed, dispatch=dispatch)
 
     def confirm_spotted_cube(cur_state):
-        """停止状態で最新フレームを待ち、(運搬対象キューブ, 近接フラグ, 下端見切れフラグ, 全候補)を返す。"""
+        """停止状態で最新フレームを待ち、(運搬対象キューブ一覧, 近接フラグ, 下端見切れフラグ, 全候補)を返す。"""
         stopped_at = monotonic()
         deadline = stopped_at + SPOT_CONFIRM_TIMEOUT_SEC
         while monotonic() < deadline:
             cur_state = read_aligned()
             if confirmation.waiting:
-                return cur_state, None, False, False, []
+                return cur_state, [], False, False, []
             frame = latest_cube_frame(min_frame_at=stopped_at)
             if frame is not None:
                 close_ahead, clipped_bottom = cube_box_proximity(frame)
@@ -507,20 +666,54 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                 all_cands = detect_cubes_in_frame(cur_state, frame, only_free=False)
                 return (
                     cur_state,
-                    free_cands[0] if free_cands else None,
+                    free_cands,
                     close_ahead,
                     clipped_bottom,
                     all_cands,
                 )
-        return cur_state, None, False, False, []
+        return cur_state, [], False, False, []
+
+    def accept_delegated_cube_if_any(cur_state):
+        """空き状態のとき、他機体から共有されたキューブ回収依頼があれば引き受けてTrueを返す。"""
+        nonlocal phase, active_pickup, active_goal, flank_waypoint, need_scan
+        nonlocal path_history, recent_cells, consecutive_escapes
+
+        goal_pt = get_current_goal()
+        if goal_pt is None:
+            return False
+        delegated = pheromone_field.claim_delegated_cube()
+        if delegated is None:
+            return False
+        if any(
+            dist(delegated, fpt) <= FAILED_CUBE_IGNORE_RADIUS_MM
+            for fpt, _ in failed_cubes
+        ):
+            return False
+
+        active_pickup = delegated
+        active_goal = goal_pt
+        flank_waypoint = None
+        need_scan = False
+        drive_map.set_detected_cube(delegated)
+        phase = "to_pickup"
+        path_history = [cur_state.position]
+        recent_cells.clear()
+        consecutive_escapes = 0
+        sync_worker_state(cur_state, returning_home_flag=False)
+        drive_map.set_status("Peer cube assigned! Heading there...")
+        print(
+            f"🤝 他のCozmoから共有されたキューブ "
+            f"(X={delegated[0]:.0f}, Y={delegated[1]:.0f} mm) を取りに向かいます！"
+        )
+        return True
 
     def scan_around_for_cube(cur_state):
-        """その場で55°ずつ360°を見渡し、見つけ次第すぐ座標を返す。"""
+        """その場で55°ずつ360°を見渡し、(見つけたキューブ一覧, 依頼受信フラグ)を返す。"""
         cam_on, _ = drive_map.cube_frame()
         if not cam_on or get_current_goal() is None:
-            return cur_state, None
+            return cur_state, [], False
         if min(table.clearances(cur_state.position)) <= inset:
-            return cur_state, None
+            return cur_state, [], False
 
         drive_map.set_status("Scanning 360 deg for Power Cube...")
         print("👀 その場で周囲を見渡して Power Cube を探します...")
@@ -528,10 +721,12 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
         cur_state = wait_for_braking(read_aligned)
 
         for step_idx in range(SCAN_MAX_STEPS):
+            sync_worker_state(cur_state, returning_home_flag=False)
             if pheromone_field.is_return_home_requested():
-                return cur_state, None
+                return cur_state, [], False
+            if accept_delegated_cube_if_any(cur_state):
+                return cur_state, [], True
 
-            # 机の外側すぐそばを向いている角度は静止待ちを飛ばして次へ回す
             edge_dist = table.approaching_edge(
                 cur_state.position, cur_state.heading_deg, inset_mm=0.0
             ).travel_mm
@@ -540,7 +735,9 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                 deadline = pause_start + SCAN_FRAME_TIMEOUT_SEC
                 while monotonic() < deadline:
                     if pheromone_field.is_return_home_requested():
-                        return cur_state, None
+                        return cur_state, [], False
+                    if accept_delegated_cube_if_any(cur_state):
+                        return cur_state, [], True
                     cur_state = read_aligned()
                     if not vision_ready():
                         cur_state = _wait_for_vision(
@@ -560,7 +757,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                             continue
                         cands = detect_cubes_in_frame(cur_state, frame, only_free=True)
                         if cands:
-                            return cur_state, cands[0]
+                            return cur_state, cands, False
                         break
 
             if step_idx == SCAN_MAX_STEPS - 1:
@@ -568,12 +765,14 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
 
             pawns_now = drive_map.pawn_positions()
             cubes_now = current_avoid_cubes()
-            if not turn_clears_pawns(
+            if not _turn_clears_obstacles(
                 cur_state.position,
                 cur_state.heading_deg,
                 1,
                 SCAN_STEP_DEG,
-                pawns_now + cubes_now,
+                pawns_now,
+                cubes_now,
+                carrying=False,
             ):
                 break
             try:
@@ -595,7 +794,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     keep_lift=False,
                 )
 
-        return cur_state, None
+        return cur_state, [], False
 
     def pick_next_patrol_target(cur_pos, pawns, cube_obstacles, goal_pt):
         nonlocal patrol_index
@@ -639,7 +838,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
         if reason_status:
             drive_map.set_status(reason_status)
 
-    print("🔍 自律探索を開始します。周囲スキャン＋机上巡回で Power Cube を探します。")
+    print("🔍 自律探索を開始します。2個目以降のキューブは避けながら空きCozmoへ即共有します。")
 
     while True:
         state = _wait_for_vision(
@@ -653,6 +852,12 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
 
         # Hキーによる手動帰還＆角での停止モード
         returning_home = pheromone_field.is_return_home_requested()
+        sync_worker_state(state, returning_home_flag=returning_home)
+
+        # 未引受の共有キューブが残っていれば運搬中も含めて一定間隔で空き機体へ再通知する
+        if pheromone_field.has_pending_cubes():
+            pheromone_field.request_dispatch(force=False)
+
         if not returning_home:
             if home_parked:
                 print("🚀 自律探索を再開します。")
@@ -679,6 +884,26 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
             flush_vision_after_special_action(restore_pawn_head=True)
             state = read_aligned()
 
+        # 運搬中は最新フレームの2個目を回避リストへ登録しつつ、空きCozmoへ即共有する
+        if carrying and phase == "to_goal":
+            carry_extras, clipped_extras = detect_carry_extra_cubes(
+                state, latest_cube_frame()
+            )
+            all_carry_obs = carry_extras + clipped_extras
+            if all_carry_obs:
+                newly_seen = False
+                for extra_pt in all_carry_obs:
+                    if register_avoid_cube(extra_pt, ttl=AVOID_CUBE_TTL_SEC):
+                        newly_seen = True
+                if newly_seen:
+                    print(
+                        f"🚧 運搬中に別のキューブを検知 "
+                        f"(X={all_carry_obs[0][0]:.0f}, Y={all_carry_obs[0][1]:.0f} mm) "
+                        "→ 避けながら空きCozmoへ共有します。"
+                    )
+            if carry_extras:
+                confirm_and_share_extra_cubes(carry_extras, dispatch=True)
+
         pawns = drive_map.pawn_positions()
         ignore_cube_near = (
             active_pickup
@@ -687,11 +912,9 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
         )
         cube_obstacles = current_avoid_cubes(ignore_near=ignore_cube_near)
 
-        pawn_close_threshold = (
-            PAWN_CLEARANCE_MM + (CARRY_PAWN_CLOSE_EXTRA_MM if carrying else 2.0)
-        )
-        cube_close_threshold = (
-            CUBE_CLOSE_CLEARANCE_MM + (CARRY_PAWN_CLOSE_EXTRA_MM if carrying else 0.0)
+        pawn_close_threshold = PAWN_CLEARANCE_MM + 2.0
+        cube_close_threshold = CUBE_CLOSE_CLEARANCE_MM + (
+            CARRY_CUBE_CLOSE_EXTRA_MM if carrying else 0.0
         )
         close_hit = _nearest_close_obstacle(
             state.position,
@@ -700,6 +923,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
             pawn_close_threshold,
             cube_obstacles,
             cube_close_threshold,
+            carrying=carrying,
         )
         if close_hit is not None:
             close_obstacle, is_cube_obs = close_hit
@@ -714,7 +938,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     "障害物から安全距離を確保できなかったため停止しました。"
                 )
             consecutive_escapes += 1
-            print("⚠️ 障害物に接近したため少し退避して別ルートを探します。")
+            print("⚠️ 障害物（ポーンまたは別キューブ）に接近したため退避して別ルートを探します。")
             state = _escape_from_obstacle(
                 robot,
                 read_aligned,
@@ -770,8 +994,11 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
             layer_name = "home"
             direct_mode = True
 
-        # --- Phase 0: 自律探索（その場スキャン ＋ 中央→4エリア巡回） ---
+        # --- Phase 0: 自律探索（他機からの回収依頼受付 ＋ スキャン ＋ 巡回） ---
         elif phase == "roam":
+            if accept_delegated_cube_if_any(state):
+                continue
+
             cam_on, _ = drive_map.cube_frame()
             goal_pt = get_current_goal()
             if not cam_on:
@@ -781,39 +1008,60 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
             else:
                 drive_map.set_status("Roaming: searching for Power Cube...")
 
-            # ポーン確認中・未登録ポーンが見えている間はポーン処理を最優先する
             if not has_unconfirmed_pawn_visible():
-                # 1. まず今の視野にキューブが入っていれば即確認
                 frame_now = latest_cube_frame()
                 close_now, _ = cube_box_proximity(frame_now)
                 free_now = detect_cubes_in_frame(state, frame_now, only_free=True)
+                all_now = detect_cubes_in_frame(state, frame_now, only_free=False)
+                # 拾わないキューブ（設置済み・失敗済み）が近距離に見えたら回避登録を更新する
+                for obs_pt in all_now:
+                    if (
+                        dist(state.position, obs_pt) <= 320.0
+                        and all(dist(obs_pt, fp) > 80.0 for fp in free_now)
+                    ):
+                        register_avoid_cube(obs_pt, ttl=AVOID_CUBE_TTL_SEC)
+                cube_obstacles = current_avoid_cubes()
+
                 if free_now or close_now:
                     stop_wheels()
                     state = wait_for_braking(read_aligned)
                     if confirmation.waiting:
                         continue
-                    state, spotted, close_ahead, clipped_bottom, all_cands = (
+                    state, spotted_list, close_ahead, clipped_bottom, all_cands = (
                         confirm_spotted_cube(state)
                     )
                     if confirmation.waiting:
                         continue
                     goal_pt = get_current_goal()
 
-                    if spotted is not None and goal_pt is not None:
-                        active_pickup = spotted
+                    if spotted_list and goal_pt is not None:
+                        primary = spotted_list[0]
+                        extras = spotted_list[1:]
+                        active_pickup = primary
                         active_goal = goal_pt
                         flank_waypoint = None
                         need_scan = False
-                        drive_map.set_detected_cube(spotted)
+                        drive_map.set_detected_cube(primary)
                         phase = "to_pickup"
                         path_history = [state.position]
                         recent_cells.clear()
                         consecutive_escapes = 0
+                        sync_worker_state(state, returning_home_flag=False)
                         drive_map.set_status("Cube spotted! Approaching...")
-                        print(
-                            f"📦 Power Cube を発見！ (X={spotted[0]:.0f}, Y={spotted[1]:.0f} mm) "
-                            "→ 回収に向かいます。"
-                        )
+                        if extras:
+                            for extra_pt in extras:
+                                register_avoid_cube(extra_pt, ttl=AVOID_CUBE_TTL_SEC)
+                            print(
+                                f"📦 Power Cube を {len(spotted_list)}個 発見！"
+                                f"手前 (X={primary[0]:.0f}, Y={primary[1]:.0f} mm) を自機で回収し、"
+                                f"残り {len(extras)}個 は回避登録＆空きCozmoへ共有します。"
+                            )
+                            pheromone_field.report_extra_cubes(extras, dispatch=True)
+                        else:
+                            print(
+                                f"📦 Power Cube を発見！ (X={primary[0]:.0f}, Y={primary[1]:.0f} mm) "
+                                "→ 回収に向かいます。"
+                            )
                         continue
 
                     if close_ahead or clipped_bottom or all_cands:
@@ -822,8 +1070,8 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                             if all_cands
                             else _ahead(state.position, state.heading_deg, 115.0)
                         )
-                        if spotted is not None and goal_pt is None:
-                            drive_map.set_detected_cube(spotted)
+                        if spotted_list and goal_pt is None:
+                            drive_map.set_detected_cube(spotted_list[0])
                             if monotonic() - no_goal_log_at >= 5.0:
                                 no_goal_log_at = monotonic()
                                 print(
@@ -845,24 +1093,37 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                             )
                         continue
 
-                # 2. スキャン予約があれば、移動前にその場でぐるっと360°見渡す
                 if need_scan and cam_on and goal_pt is not None and monotonic() >= cube_detect_resume_at:
                     need_scan = False
-                    state, scanned_cube = scan_around_for_cube(state)
-                    if scanned_cube is not None:
-                        active_pickup = scanned_cube
+                    state, scanned_list, got_delegated = scan_around_for_cube(state)
+                    if got_delegated:
+                        continue
+                    if scanned_list:
+                        primary = scanned_list[0]
+                        extras = scanned_list[1:]
+                        active_pickup = primary
                         active_goal = get_current_goal()
                         flank_waypoint = None
-                        drive_map.set_detected_cube(scanned_cube)
+                        drive_map.set_detected_cube(primary)
                         phase = "to_pickup"
                         path_history = [state.position]
                         recent_cells.clear()
                         consecutive_escapes = 0
+                        sync_worker_state(state, returning_home_flag=False)
                         drive_map.set_status("Cube found by scan! Approaching...")
-                        print(
-                            f"📦 スキャンで Power Cube を発見！ "
-                            f"(X={scanned_cube[0]:.0f}, Y={scanned_cube[1]:.0f} mm) → 回収に向かいます。"
-                        )
+                        if extras:
+                            for extra_pt in extras:
+                                register_avoid_cube(extra_pt, ttl=AVOID_CUBE_TTL_SEC)
+                            print(
+                                f"📦 スキャンで Power Cube を {len(scanned_list)}個 発見！"
+                                f"手前を自機で回収し、残り {len(extras)}個 は回避登録＆空きCozmoへ共有します。"
+                            )
+                            pheromone_field.report_extra_cubes(extras, dispatch=True)
+                        else:
+                            print(
+                                f"📦 スキャンで Power Cube を発見！ "
+                                f"(X={primary[0]:.0f}, Y={primary[1]:.0f} mm) → 回収に向かいます。"
+                            )
                         continue
 
             now = monotonic()
@@ -889,8 +1150,12 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
             layer_name = "home"
             direct_mode = True
 
-        # --- Phase 1: 発見したキューブへ接近（直線上にポーンがいれば横へ回り込む） ---
+        # --- Phase 1: 発見したキューブへ接近（途中で見えた2個目も回避登録＆即共有） ---
         elif phase == "to_pickup":
+            if pheromone_field.consume_conflict_yield(active_pickup):
+                enter_roam("Yielded cube to peer. Searching...", scan_first=True)
+                continue
+
             if has_unconfirmed_pawn_visible():
                 stop_wheels()
                 state = read_aligned()
@@ -932,34 +1197,48 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     active_pickup = best_cand
                     drive_map.set_detected_cube(best_cand)
 
+                # 自機の目的キューブ以外に別のキューブが映っていれば回避登録＋即共有
+                other_cubes = [
+                    pt
+                    for pt in live_cands
+                    if dist(pt, active_pickup) > EXTRA_CUBE_SEP_FROM_TARGET_MM
+                ]
+                if other_cubes:
+                    for extra_pt in other_cubes:
+                        register_avoid_cube(extra_pt, ttl=AVOID_CUBE_TTL_SEC)
+                    cube_obstacles = current_avoid_cubes(ignore_near=active_pickup)
+                    confirm_and_share_extra_cubes(other_cubes, dispatch=True)
+
             if _pawn_too_close_to_cube(active_pickup, pawns):
                 print("⚠️ キューブのすぐ隣にポーンがあるため接触防止のためスキップします。")
                 mark_failed_cube(active_pickup)
                 enter_roam("Pawn next to cube. Resuming search...", scan_first=False)
                 continue
 
-            line_blocked = _line_blocked_by_pawns(
-                state.position, active_pickup, pawns
+            line_blocked = _line_blocked_by_obstacles(
+                state.position, active_pickup, pawns, cube_obstacles, carrying=False
             )
             if line_blocked:
                 need_new_flank = (
                     flank_waypoint is None
                     or dist(state.position, flank_waypoint) <= FLANK_ARRIVAL_RADIUS_MM
-                    or _line_blocked_by_pawns(flank_waypoint, active_pickup, pawns)
+                    or _line_blocked_by_obstacles(
+                        flank_waypoint, active_pickup, pawns, cube_obstacles, carrying=False
+                    )
                 )
                 if need_new_flank:
                     flank_waypoint = _choose_flank_waypoint(
                         table, inset, state.position, active_pickup, pawns, cube_obstacles
                     )
                     if flank_waypoint is None:
-                        print("⚠️ ポーンを回り込んでキューブ正面へ入れる位置がないためスキップします。")
+                        print("⚠️ 障害物を回り込んでキューブ正面へ入れる位置がないためスキップします。")
                         mark_failed_cube(active_pickup)
-                        enter_roam("Pawn blocks cube approach. Searching...", scan_first=False)
+                        enter_roam("Obstacle blocks cube approach. Searching...", scan_first=False)
                         continue
                     print(
-                        "↪️ 直線上にポーンがあるため、横へ回り込んでからキューブに接近します。"
+                        "↪️ 直線上にポーンまたは別キューブがあるため、横へ回り込んでから接近します。"
                     )
-                    drive_map.set_status("Flanking pawn before cube pickup...")
+                    drive_map.set_status("Flanking obstacle before cube pickup...")
 
                 target = flank_waypoint
                 dist_to_target = dist(state.position, target)
@@ -977,7 +1256,10 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     if has_unconfirmed_pawn_visible():
                         continue
                     pawns = drive_map.pawn_positions()
-                    if _line_blocked_by_pawns(state.position, active_pickup, pawns):
+                    cube_obstacles = current_avoid_cubes(ignore_near=active_pickup)
+                    if _line_blocked_by_obstacles(
+                        state.position, active_pickup, pawns, cube_obstacles, carrying=False
+                    ):
                         continue
 
                     if clipped_bottom:
@@ -1019,6 +1301,8 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
 
                     goal_pt = get_current_goal()
                     if picked_height is not None and goal_pt is not None:
+                        remove_avoid_cube_near(active_pickup)
+                        pheromone_field.remove_shared_cube_near(active_pickup)
                         state, carry_height = prepare_carry_posture(
                             state, picked_height
                         )
@@ -1033,7 +1317,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                         drive_map.set_status("Carrying cube to Goal via pheromone")
                         print(
                             "🚚 キューブ保持成功！リフト最上部＋下向き視点で"
-                            "既知マップ・フェロモン経路に沿って Goal へ運搬します。"
+                            "ポーンと別キューブを避けながら Goal へ運搬します。"
                         )
                     else:
                         if picked_height is not None:
@@ -1063,7 +1347,6 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                         enter_roam("Pickup skipped. Resuming search...", scan_first=True)
                     continue
 
-                # 30cmより遠い間は速く接近し、30cm以内に入ってから低速・小刻みに切り替える
                 if dist_to_target > FAR_APPROACH_SWITCH_MM:
                     step_limit = min(
                         FAR_APPROACH_STEP_MM,
@@ -1079,30 +1362,37 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                 layer_name = "home"
                 direct_mode = True
 
-        # --- Phase 2: Goal へフェロモン運搬 → 精密設置 ---
+        # --- Phase 2: Goal へフェロモン運搬 → 精密設置（別キューブは持ち上げ外形込みで回避） ---
         elif phase == "to_goal":
             target = active_goal
             dist_to_target = dist(state.position, target)
-            if dist_to_target <= DELIVERY_HANDOFF_RADIUS_MM:
+            goal_line_blocked = (
+                dist_to_target > 65.0
+                and _line_blocked_by_obstacles(
+                    state.position, active_goal, pawns, cube_obstacles, carrying=True
+                )
+            )
+            if dist_to_target <= DELIVERY_HANDOFF_RADIUS_MM and not goal_line_blocked:
                 stop_wheels()
                 state = wait_for_braking(read_aligned)
                 print("🎯 Goal 付近に到達しました。キューブを精密設置します...")
+                delivery_height = min(carry_height, robot.lift_position.height.mm)
                 state = deliver_cube_at_goal(
                     robot,
                     lambda: read_for_cube(check_pawns=False),
                     drive_map,
                     inset,
                     active_goal,
-                    carry_height,
+                    delivery_height,
                 )
                 carrying = False
                 carry_height = None
 
-                if dist(state.position, active_goal) < 105.0:
+                if dist(state.position, active_goal) < 120.0:
                     back_clear = table.approaching_edge(
                         state.position, state.heading_deg + 180.0, inset_mm=inset
                     ).travel_mm
-                    extra_back = min(35.0, max(0.0, back_clear - STOP_MARGIN_MM))
+                    extra_back = min(40.0, max(0.0, back_clear - STOP_MARGIN_MM))
                     if extra_back >= 12.0:
                         state = _back_off_straight(
                             robot,
@@ -1273,6 +1563,29 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                 )
                 continue
 
+            # 旋回後に目の前に2個目のキューブが映ったら前進せず即回避＆空きCozmoへ共有する
+            if carrying and phase == "to_goal":
+                extras_after_turn, clipped_after_turn = detect_carry_extra_cubes(
+                    state, latest_cube_frame()
+                )
+                all_after_turn = extras_after_turn + clipped_after_turn
+                if all_after_turn:
+                    for extra_pt in all_after_turn:
+                        register_avoid_cube(extra_pt, ttl=AVOID_CUBE_TTL_SEC)
+                    if extras_after_turn:
+                        confirm_and_share_extra_cubes(extras_after_turn, dispatch=True)
+                    if (
+                        _blocking_cube(
+                            state.position,
+                            state.heading_deg,
+                            all_after_turn,
+                            step_limit + CARRY_FRONT_MM + CUBE_AVOID_CLEARANCE_MM,
+                            carrying=True,
+                        )
+                        is not None
+                    ):
+                        continue
+
             if not returning_home and not carrying and not has_unconfirmed_pawn_visible():
                 f_after_turn = latest_cube_frame()
                 close_t, _ = cube_box_proximity(f_after_turn)
@@ -1285,7 +1598,42 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     continue
 
         def should_stop_for_cube(cur_st):
-            if carrying or has_unconfirmed_pawn_visible():
+            if carrying:
+                frame_live = latest_cube_frame()
+                if frame_live is None:
+                    return False
+                carry_extras, clipped_extras = detect_carry_extra_cubes(
+                    cur_st, frame_live
+                )
+                all_live_obs = carry_extras + clipped_extras
+                if not all_live_obs:
+                    return False
+                should_break = False
+                for extra_pt in all_live_obs:
+                    register_avoid_cube(extra_pt, ttl=AVOID_CUBE_TTL_SEC)
+                    if (
+                        _blocking_cube(
+                            cur_st.position,
+                            cur_st.heading_deg,
+                            (extra_pt,),
+                            step_limit + CARRY_FRONT_MM + CUBE_AVOID_CLEARANCE_MM,
+                            carrying=True,
+                        )
+                        is not None
+                        or _obstacle_clearance(
+                            cur_st.position,
+                            cur_st.heading_deg,
+                            extra_pt,
+                            carrying=True,
+                        )
+                        <= CUBE_AVOID_CLEARANCE_MM
+                    ):
+                        should_break = True
+                if carry_extras:
+                    confirm_and_share_extra_cubes(carry_extras, dispatch=True)
+                return should_break
+
+            if has_unconfirmed_pawn_visible():
                 return False
             frame_live = latest_cube_frame()
             if frame_live is None:
@@ -1344,6 +1692,77 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                 recent_cells = recent_cells[-10:]
 
 
+def _obstacle_clearance(pos, heading_deg, obstacle, *, carrying=False):
+    """機体（運搬中は保持キューブ前端まで含む外形）から障害物中心までの距離を返す。"""
+    rx, ry = rotate_point(
+        (obstacle[0] - pos[0], obstacle[1] - pos[1]), -heading_deg
+    )
+    front = CARRY_FRONT_MM if carrying else FRONT_MM
+    half_w = CARRY_HALF_WIDTH_MM if carrying else HALF_WIDTH_MM
+    return hypot(
+        max(rx - front, -REAR_MM - rx, 0.0),
+        max(abs(ry) - half_w, 0.0),
+    )
+
+
+def _turn_clears_obstacles(
+    pos,
+    heading,
+    direction,
+    angle,
+    pawns,
+    cube_obstacles,
+    *,
+    carrying=False,
+    relaxed=False,
+):
+    """旋回中に機体および運搬中キューブがポーン・別キューブに接触しないか確認する。"""
+    if not pawns and not cube_obstacles:
+        return True
+    center = _ahead(pos, heading, -TURN_CENTER_BACK_MM)
+    steps = max(1, ceil(angle / 5.0))
+    pawn_min = PAWN_CLEARANCE_MM + (1.0 if relaxed else 4.0)
+    cube_base = CUBE_CLOSE_CLEARANCE_MM + (
+        CARRY_CUBE_CLOSE_EXTRA_MM if carrying else 0.0
+    )
+    cube_min = cube_base + (2.0 if relaxed else 8.0)
+    for step in range(steps + 1):
+        yaw = heading + direction * angle * step / steps
+        pose = _ahead(center, yaw, TURN_CENTER_BACK_MM)
+        if any(
+            _obstacle_clearance(pose, yaw, pawn, carrying=carrying) <= pawn_min
+            for pawn in pawns
+        ):
+            return False
+        if any(
+            _obstacle_clearance(pose, yaw, cube, carrying=carrying) <= cube_min
+            for cube in cube_obstacles
+        ):
+            return False
+    return True
+
+
+def _cluster_cube_points(points, merge_distance_mm):
+    """近接した重複検知枠を1個のキューブ中心へまとめる。"""
+    clusters = []
+    for pt in points:
+        matched = None
+        for cluster in clusters:
+            cx = sum(p[0] for p in cluster) / len(cluster)
+            cy = sum(p[1] for p in cluster) / len(cluster)
+            if dist(pt, (cx, cy)) <= merge_distance_mm:
+                matched = cluster
+                break
+        if matched is not None:
+            matched.append(pt)
+        else:
+            clusters.append([pt])
+    return [
+        (sum(p[0] for p in c) / len(c), sum(p[1] for p in c) / len(c))
+        for c in clusters
+    ]
+
+
 def _clamp_inside_table(point, table, *, margin=25.0):
     u, v = rotate_point(point, -table.angle_deg)
     u = min(table.u_max - margin, max(table.u_min + margin, u))
@@ -1374,27 +1793,37 @@ def _pawn_too_close_to_cube(cube, pawns):
     return any(dist(cube, p) < PAWN_CUBE_MIN_SEP_MM for p in pawns)
 
 
-def _line_blocked_by_pawns(start, end, pawns):
-    """start→end の直線（接近コリドー）上にポーンが入っているか判定する。"""
-    if not pawns:
+def _line_blocked_by_obstacles(start, end, pawns, cube_obstacles, *, carrying=False):
+    """start→end の直線（接近コリドー）上にポーンまたは別キューブが入っているか判定する。"""
+    if not pawns and not cube_obstacles:
         return False
     dx = end[0] - start[0]
     dy = end[1] - start[1]
     length2 = dx * dx + dy * dy
     if length2 < 1e-6:
         return False
-    corridor_half = HALF_WIDTH_MM + PAWN_CLEARANCE_MM + 8.0
+    half_w = CARRY_HALF_WIDTH_MM if carrying else HALF_WIDTH_MM
+    pawn_corridor = half_w + PAWN_CLEARANCE_MM + 8.0
+    cube_corridor = half_w + CUBE_AVOID_CLEARANCE_MM + 4.0
+
     for pawn in pawns:
         t = ((pawn[0] - start[0]) * dx + (pawn[1] - start[1]) * dy) / length2
         if -0.05 <= t <= 1.0:
             proj = (start[0] + dx * t, start[1] + dy * t)
-            if dist(pawn, proj) <= corridor_half:
+            if dist(pawn, proj) <= pawn_corridor:
+                return True
+
+    for cube in cube_obstacles:
+        t = ((cube[0] - start[0]) * dx + (cube[1] - start[1]) * dy) / length2
+        if -0.05 <= t <= 0.95:
+            proj = (start[0] + dx * t, start[1] + dy * t)
+            if dist(cube, proj) <= cube_corridor:
                 return True
     return False
 
 
 def _choose_flank_waypoint(table, inset, pos, cube, pawns, cube_obstacles):
-    """ポーンを挟まずにキューブへ直線接近できる側面の立ち位置を選ぶ。"""
+    """ポーンや別キューブを挟まずにキューブへ直線接近できる側面の立ち位置を選ぶ。"""
     best = None
     best_cost = float("inf")
     pawn_margin = HALF_WIDTH_MM + PAWN_CLEARANCE_MM + 16.0
@@ -1410,10 +1839,16 @@ def _choose_flank_waypoint(table, inset, pos, cube, pawns, cube_obstacles):
                 continue
             if any(dist(cand, c) <= cube_margin for c in cube_obstacles):
                 continue
-            if _line_blocked_by_pawns(cand, cube, pawns):
+            if _line_blocked_by_obstacles(
+                cand, cube, pawns, cube_obstacles, carrying=False
+            ):
                 continue
             cost = dist(pos, cand) + (
-                120.0 if _line_blocked_by_pawns(pos, cand, pawns) else 0.0
+                120.0
+                if _line_blocked_by_obstacles(
+                    pos, cand, pawns, cube_obstacles, carrying=False
+                )
+                else 0.0
             )
             if cost < best_cost:
                 best_cost = cost
@@ -1483,28 +1918,30 @@ def _table_center(table):
     return rotate_point((u_mid, v_mid), table.angle_deg)
 
 
-def _blocking_cube(pos, heading_deg, cubes, lookahead_mm):
+def _blocking_cube(pos, heading_deg, cubes, lookahead_mm, *, carrying=False):
+    half_w = CARRY_HALF_WIDTH_MM if carrying else HALF_WIDTH_MM
+    lat_limit = half_w + CUBE_AVOID_CLEARANCE_MM
     for cube in cubes:
         rx, ry = rotate_point(
             (cube[0] - pos[0], cube[1] - pos[1]), -heading_deg
         )
-        if 0 < rx <= lookahead_mm and abs(ry) <= HALF_WIDTH_MM + CUBE_AVOID_CLEARANCE_MM:
+        if 0 < rx <= lookahead_mm and abs(ry) <= lat_limit:
             return cube
     return None
 
 
 def _nearest_close_obstacle(
-    pos, heading_deg, pawns, pawn_thresh, cubes, cube_thresh
+    pos, heading_deg, pawns, pawn_thresh, cubes, cube_thresh, *, carrying=False
 ):
     close = [
-        (pawn_clearance(pos, heading_deg, pawn), pawn, False)
+        (_obstacle_clearance(pos, heading_deg, pawn, carrying=carrying), pawn, False)
         for pawn in pawns
-        if pawn_clearance(pos, heading_deg, pawn) <= pawn_thresh
+        if _obstacle_clearance(pos, heading_deg, pawn, carrying=carrying) <= pawn_thresh
     ]
     close.extend(
-        (pawn_clearance(pos, heading_deg, cube) - 15.0, cube, True)
+        (_obstacle_clearance(pos, heading_deg, cube, carrying=carrying) - 10.0, cube, True)
         for cube in cubes
-        if pawn_clearance(pos, heading_deg, cube) <= cube_thresh
+        if _obstacle_clearance(pos, heading_deg, cube, carrying=carrying) <= cube_thresh
     )
     if not close:
         return None
@@ -1619,9 +2056,7 @@ def _move_escape(
     start_pos = state.position
     deadline = monotonic() + ESCAPE_TIMEOUT_SECONDS
     speed = ESCAPE_SPEED_MMPS * chosen_sign
-    clear_target = CUBE_AVOID_CLEARANCE_MM + (
-        CARRY_PAWN_CLOSE_EXTRA_MM + 8.0 if carrying else 10.0
-    )
+    clear_target = CUBE_AVOID_CLEARANCE_MM + 8.0
     robot.drive_wheels(speed, speed)
     try:
         while True:
@@ -1630,7 +2065,10 @@ def _move_escape(
                 break
             if (
                 obstacle is not None
-                and pawn_clearance(state.position, state.heading_deg, obstacle) >= clear_target
+                and _obstacle_clearance(
+                    state.position, state.heading_deg, obstacle, carrying=carrying
+                )
+                >= clear_target
             ):
                 break
             if monotonic() >= deadline:
@@ -1651,6 +2089,7 @@ def _plan_safe_turn(
     cube_obstacles,
     *,
     carrying=False,
+    relaxed=False,
     table=None,
     inset=0.0,
 ):
@@ -1666,13 +2105,32 @@ def _plan_safe_turn(
 
     direction = 1 if angle_diff >= 0 else -1
     angle = abs(angle_diff)
-    all_obs = pawns + cube_obstacles
-    if turn_clears_pawns(pos, current_heading_deg, direction, angle, all_obs):
+    if _turn_clears_obstacles(
+        pos,
+        current_heading_deg,
+        direction,
+        angle,
+        pawns,
+        cube_obstacles,
+        carrying=carrying,
+        relaxed=relaxed,
+    ):
         return (direction, angle)
 
     alt_angle = 360.0 - angle
-    if not carrying and alt_angle <= MAX_ALT_TURN_DEG and turn_clears_pawns(
-        pos, current_heading_deg, -direction, alt_angle, all_obs
+    if (
+        not carrying
+        and alt_angle <= MAX_ALT_TURN_DEG
+        and _turn_clears_obstacles(
+            pos,
+            current_heading_deg,
+            -direction,
+            alt_angle,
+            pawns,
+            cube_obstacles,
+            carrying=carrying,
+            relaxed=relaxed,
+        )
     ):
         return (-direction, alt_angle)
 
@@ -1701,16 +2159,23 @@ def _choose_next_heading(
     current_clearance = min(table.clearances(pos))
     eval_step = min(field.cell_size_mm, step_limit_mm) if relaxed else field.cell_size_mm
     min_travel = RELAXED_MIN_TRAVEL_MM if relaxed else MIN_STEP_TRAVEL_MM
-    extra_clearance = (CARRY_PAWN_PLAN_EXTRA_MM if carrying else 0.0) + (
-        0.0 if relaxed else PAWN_PLAN_EXTRA_MM
+    front_extent = CARRY_FRONT_MM if carrying else FRONT_MM
+    extra_clearance = 0.0 if relaxed else PAWN_PLAN_EXTRA_MM
+    pawn_lookahead = step_limit_mm + front_extent + (2.0 if relaxed else 6.0)
+    cube_close_base = CUBE_CLOSE_CLEARANCE_MM + (
+        CARRY_CUBE_CLOSE_EXTRA_MM if carrying else 0.0
     )
-    pawn_lookahead = (
+    cube_lookahead = (
         step_limit_mm
-        + FRONT_MM
-        + (CARRY_PAWN_PLAN_EXTRA_MM if carrying else 0.0)
-        + (2.0 if relaxed else 6.0)
+        + front_extent
+        + (cube_close_base if relaxed else CUBE_AVOID_CLEARANCE_MM)
     )
-    cube_lookahead = pawn_lookahead + 15.0
+    pawn_min_clear = PAWN_CLEARANCE_MM + extra_clearance
+    cube_min_clear = (
+        cube_close_base + 4.0
+        if relaxed
+        else CUBE_AVOID_CLEARANCE_MM + extra_clearance
+    )
 
     candidate_angles = [
         _wrap_deg(goal_angle + offset)
@@ -1751,7 +2216,7 @@ def _choose_next_heading(
         if blocking_pawn(pos, ang, pawns, pawn_lookahead) is not None:
             continue
 
-        if _blocking_cube(pos, ang, cube_obstacles, cube_lookahead) is not None:
+        if _blocking_cube(pos, ang, cube_obstacles, cube_lookahead, carrying=carrying) is not None:
             continue
 
         turn_plan = _plan_safe_turn(
@@ -1761,6 +2226,7 @@ def _choose_next_heading(
             pawns,
             cube_obstacles,
             carrying=carrying,
+            relaxed=relaxed,
             table=table,
             inset=inset,
         )
@@ -1768,15 +2234,13 @@ def _choose_next_heading(
             continue
 
         if any(
-            pawn_clearance((nx, ny), ang, pawn)
-            <= PAWN_CLEARANCE_MM + extra_clearance
+            _obstacle_clearance((nx, ny), ang, pawn, carrying=carrying) <= pawn_min_clear
             for pawn in pawns
         ):
             continue
 
         if any(
-            pawn_clearance((nx, ny), ang, cube)
-            <= CUBE_AVOID_CLEARANCE_MM + extra_clearance
+            _obstacle_clearance((nx, ny), ang, cube, carrying=carrying) <= cube_min_clear
             for cube in cube_obstacles
         ):
             continue
@@ -1853,9 +2317,13 @@ def _advance_step(
     next_check = 0.0
     moving = False
     moved_any = False
-    lookahead = step_limit_mm + FRONT_MM + (CARRY_PAWN_PLAN_EXTRA_MM if carrying else 0.0)
-    close_pawn_thresh = PAWN_CLEARANCE_MM + (CARRY_PAWN_CLOSE_EXTRA_MM if carrying else 2.0)
-    close_cube_thresh = CUBE_CLOSE_CLEARANCE_MM + (CARRY_PAWN_CLOSE_EXTRA_MM if carrying else 0.0)
+    front_extent = CARRY_FRONT_MM if carrying else FRONT_MM
+    close_cube_thresh = CUBE_CLOSE_CLEARANCE_MM + (
+        CARRY_CUBE_CLOSE_EXTRA_MM if carrying else 0.0
+    )
+    pawn_lookahead = step_limit_mm + front_extent
+    cube_lookahead = step_limit_mm + front_extent + close_cube_thresh
+    close_pawn_thresh = PAWN_CLEARANCE_MM + 2.0
 
     while True:
         if not vision_ready():
@@ -1898,14 +2366,15 @@ def _advance_step(
                 state.position,
                 state.heading_deg,
                 pawns,
-                lookahead,
+                pawn_lookahead,
             )
             is not None
             or _blocking_cube(
                 state.position,
                 state.heading_deg,
                 cubes,
-                lookahead + 15.0,
+                cube_lookahead,
+                carrying=carrying,
             )
             is not None
             or _nearest_close_obstacle(
@@ -1915,6 +2384,7 @@ def _advance_step(
                 close_pawn_thresh,
                 cubes,
                 close_cube_thresh,
+                carrying=carrying,
             )
             is not None
         ):

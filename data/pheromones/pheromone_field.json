@@ -1,0 +1,19 @@
+{
+  "type": "pheromone_sync",
+  "cell_mm": 40.0,
+  "start": [
+    299.9,
+    152.3
+  ],
+  "goal": [
+    -386.4,
+    -282.2
+  ],
+  "best_len": null,
+  "cells": [],
+  "best_path": [],
+  "pawns": [],
+  "idle": false,
+  "pending_cubes": [],
+  "claimed_cube": null
+}
