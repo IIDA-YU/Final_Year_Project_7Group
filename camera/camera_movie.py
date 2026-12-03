@@ -163,6 +163,7 @@ def show_camera(
                             pitch_rad,
                             body_pitch_rad,
                             image,
+                            camera_pose=pose,
                         )
                     )
                 processed_at = received_at

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from math import atan2, degrees, dist, radians
 from threading import Lock
+from typing import TYPE_CHECKING
 
 from PIL.Image import Image
 
@@ -16,6 +17,8 @@ from data.roaming_map_files import (
     read_map_json,
 )
 
+if TYPE_CHECKING:
+    from camera.pawn_detection import CameraPose
 
 POWER_CUBE_SIDE_MM = 44.0
 # 同じポーンを別角度・別時刻で検知したときの誤差を吸収する統合半径
@@ -30,6 +33,7 @@ class CubeFrame:
     pitch_rad: float
     body_pitch_rad: float
     image: Image
+    camera_pose: "CameraPose | None" = None
 
 
 class DriveMap:

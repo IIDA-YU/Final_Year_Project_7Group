@@ -87,6 +87,10 @@ class _VisionPause(Exception):
         self.state = state
 
 
+class DeliveryPathBlocked(RuntimeError):
+    """キューブを保持したまま、設置経路を組み直す必要がある。"""
+
+
 def _wait_for_vision(
     robot,
     read,
@@ -279,9 +283,15 @@ def acquire_and_pickup_cube(
             return state, None, None
 
 
-def deliver_cube_at_goal(robot, read, drive_map, inset, goal, carry_height):
+def deliver_cube_at_goal(
+    robot, read, drive_map, inset, goal, carry_height, *,
+    motion_is_clear=None, read_after_drop=None,
+):
     """現在地からGoal座標へキューブを精密設置して後退する。"""
-    return _deliver_cube(robot, read, drive_map, inset, goal, carry_height)
+    return _deliver_cube(
+        robot, read, drive_map, inset, goal, carry_height,
+        motion_is_clear=motion_is_clear, read_after_drop=read_after_drop,
+    )
 
 
 def drop_cube_in_place(robot, read, drive_map, inset):
@@ -585,8 +595,15 @@ def _wait_for_lift(robot, read, height):
             raise RuntimeError("リフトが目標の高さに到達しませんでした。")
 
 
-def _deliver_cube(robot, read, drive_map, inset, goal, carry_height):
+def _deliver_cube(
+    robot, read, drive_map, inset, goal, carry_height, *,
+    motion_is_clear=None, read_after_drop=None,
+):
     table = drive_map.table
+
+    def require_clear(position, heading, **motion):
+        if motion_is_clear is not None and not motion_is_clear(position, heading, **motion):
+            raise DeliveryPathBlocked("別のキューブやポーンが設置経路に入りました。")
 
     def read_carrying():
         current = read()
@@ -598,11 +615,14 @@ def _deliver_cube(robot, read, drive_map, inset, goal, carry_height):
                 "運搬中にリフトの高さが下がったため停止しました。"
                 f" (現在={current_lift:.1f}mm / 基準={carry_height:.1f}mm)"
             )
+        require_clear(current.position, current.heading_deg)
         return current
 
     state = read_carrying()
-    route = _delivery_route(table, inset, state, goal)
+    route = _delivery_route(table, inset, state, goal, motion_is_clear=motion_is_clear)
     if route is None:
+        if motion_is_clear is not None:
+            raise DeliveryPathBlocked("障害物や机の縁を避けて設置できる経路がありません。")
         start_clearance = min(table.clearances(state.position))
         goal_clearance = min(table.clearances(goal))
         raise RuntimeError(
@@ -612,30 +632,47 @@ def _deliver_cube(robot, read, drive_map, inset, goal, carry_height):
 
     drive_map.set_status("Carrying cube to Goal")
     if route.backoff_mm:
+        require_clear(state.position, state.heading_deg, distance=-route.backoff_mm - STOP_MARGIN_MM)
         state = _advance_step(robot, read_carrying, state, route.backoff_mm, speed=-FORWARD_SPEED_MMPS)
     for waypoint in route.waypoints:
-        state = _move_carrying(robot, read_carrying, state, table, inset, waypoint)
+        state = _move_carrying(robot, read_carrying, state, table, inset, waypoint, require_clear=require_clear)
     if dist(_ahead(state.position, state.heading_deg, CARRY_OFFSET_MM), route.placement) > MIN_STEP_MM:
-        state = _move_carrying(robot, read_carrying, state, table, inset, route.placement, stop_short=CARRY_OFFSET_MM)
+        state = _move_carrying(
+            robot, read_carrying, state, table, inset, route.placement,
+            stop_short=CARRY_OFFSET_MM, require_clear=require_clear,
+        )
 
     state = read_carrying()
     if dist(_ahead(state.position, state.heading_deg, CARRY_OFFSET_MM), goal) > GOAL_TOLERANCE_MM:
         raise RuntimeError("キューブをGoalの位置に合わせられませんでした。")
     if not _has_put_down_room(table, inset, state.position, state.heading_deg):
         raise RuntimeError("Goalでキューブを下ろしたあとに後退する余裕がありません。")
+    require_clear(
+        state.position, state.heading_deg,
+        distance=-PUT_DOWN_BACKOFF_MM - STOP_MARGIN_MM, carrying=False,
+    )
 
     drive_map.set_status("Setting cube down at Goal")
     robot.set_lift_height(MIN_LIFT_HEIGHT.mm)
-    state = _wait_for_lift(robot, read, MIN_LIFT_HEIGHT.mm)
-    state = _advance_step(robot, read, state, PUT_DOWN_BACKOFF_MM, speed=-FORWARD_SPEED_MMPS)
+    read_after_drop = read_after_drop or read
+    state = _wait_for_lift(robot, read_after_drop, MIN_LIFT_HEIGHT.mm)
+    if motion_is_clear is None or motion_is_clear(
+        state.position, state.heading_deg, distance=-PUT_DOWN_BACKOFF_MM - STOP_MARGIN_MM,
+        carrying=False,
+    ):
+        state = _advance_step(
+            robot, read_after_drop, state, PUT_DOWN_BACKOFF_MM, speed=-FORWARD_SPEED_MMPS
+        )
     drive_map.set_status("Cube delivered to Goal")
-    print("Goalの位置でリフトを下ろし、後退しました。")
+    print("Goalの位置でリフトを下ろしました。")
     return state
 
 
-def _delivery_route(table, inset, state, goal):
+def _delivery_route(table, inset, state, goal, *, motion_is_clear=None):
     lifted_center = _ahead(state.position, state.heading_deg, CARRY_OFFSET_MM)
-    if dist(lifted_center, goal) <= MIN_STEP_MM and _has_put_down_room(table, inset, state.position, state.heading_deg):
+    if dist(lifted_center, goal) <= MIN_STEP_MM and _delivery_site_is_clear(
+        table, inset, state.position, state.heading_deg, motion_is_clear
+    ):
         return DeliveryRoute(goal)
 
     center = rotate_point(((table.u_min + table.u_max) / 2, (table.v_min + table.v_max) / 2), table.angle_deg)
@@ -645,9 +682,15 @@ def _delivery_route(table, inset, state, goal):
         end = _ahead(state.position, state.heading_deg, -(distance + STOP_MARGIN_MM))
         if not _carry_pose_is_clear(table, inset, end, state.heading_deg):
             break
+        if motion_is_clear is not None and not motion_is_clear(
+            state.position, state.heading_deg, distance=-distance - STOP_MARGIN_MM
+        ):
+            break
         starts.append((_ahead(state.position, state.heading_deg, -distance), state.heading_deg, (), distance))
     for position, heading, _, backoff in tuple(starts):
-        if (dist(position, center) > MIN_STEP_MM and _carry_leg_is_clear(table, inset, position, heading, center)):
+        if dist(position, center) > MIN_STEP_MM and _carry_leg_is_clear(
+            table, inset, position, heading, center, motion_is_clear=motion_is_clear
+        ):
             starts.append((center, _bearing(position, center), (center,), backoff))
 
     # 正確なGoalを優先し、制動用の余裕が取れない時だけ許容誤差内で内側を試す。
@@ -665,24 +708,32 @@ def _delivery_route(table, inset, state, goal):
 
     for placement in placements:
         for position, heading, prefix, backoff in starts:
-            approach = _delivery_approach(table, inset, position, heading, placement)
+            approach = _delivery_approach(
+                table, inset, position, heading, placement, motion_is_clear=motion_is_clear
+            )
             if approach is not None:
                 return DeliveryRoute(placement, prefix + approach, backoff)
-    if dist(lifted_center, goal) <= GOAL_TOLERANCE_MM and _has_put_down_room(table, inset, state.position, state.heading_deg):
+    if dist(lifted_center, goal) <= GOAL_TOLERANCE_MM and _delivery_site_is_clear(
+        table, inset, state.position, state.heading_deg, motion_is_clear
+    ):
         return DeliveryRoute(lifted_center)
     return None
 
 
-def _delivery_approach(table, inset, position, heading, goal):
+def _delivery_approach(table, inset, position, heading, goal, *, motion_is_clear=None):
     if (dist(_ahead(position, heading, CARRY_OFFSET_MM), goal) <= MIN_STEP_MM
-            and _has_put_down_room(table, inset, position, heading)):
+            and _delivery_site_is_clear(table, inset, position, heading, motion_is_clear)):
         return ()
 
     direct_heading = _bearing(position, goal)
     if dist(position, goal) > CARRY_OFFSET_MM + MIN_STEP_MM:
         destination = _ahead(goal, direct_heading, -CARRY_OFFSET_MM)
-        if (_carry_leg_is_clear(table, inset, position, heading, destination)
-                and _has_put_down_room(table, inset, destination, direct_heading)):
+        if (
+            _carry_leg_is_clear(
+                table, inset, position, heading, destination, motion_is_clear=motion_is_clear
+            )
+            and _delivery_site_is_clear(table, inset, destination, direct_heading, motion_is_clear)
+        ):
             return ()
 
     # 直行できない場合は、斜めを含めて設置時の向きと進入距離を試す。
@@ -690,13 +741,16 @@ def _delivery_approach(table, inset, position, heading, goal):
     for offset in range(0, 360, 5):
         arrival_heading = table.angle_deg + offset
         destination = _ahead(goal, arrival_heading, -CARRY_OFFSET_MM)
-        if not _has_put_down_room(table, inset, destination, arrival_heading):
+        if not _delivery_site_is_clear(table, inset, destination, arrival_heading, motion_is_clear):
             continue
         for approach_distance in (30.0, CARRY_STEP_MM):
             approach = _ahead(destination, arrival_heading, -approach_distance)
             first_heading = _bearing(position, approach) if dist(position, approach) > MIN_STEP_MM else heading
-            if (_carry_leg_is_clear(table, inset, approach, first_heading, destination)
-                    and _carry_leg_is_clear(table, inset, position, heading, approach)):
+            if _carry_leg_is_clear(
+                table, inset, approach, first_heading, destination, motion_is_clear=motion_is_clear
+            ) and _carry_leg_is_clear(
+                table, inset, position, heading, approach, motion_is_clear=motion_is_clear
+            ):
                 candidates.append((dist(position, approach) + approach_distance, approach))
     if candidates:
         _, approach = min(candidates)
@@ -704,7 +758,7 @@ def _delivery_approach(table, inset, position, heading, goal):
     return None
 
 
-def _move_carrying(robot, read, state, table, inset, target, *, stop_short=0.0):
+def _move_carrying(robot, read, state, table, inset, target, *, require_clear, stop_short=0.0):
     tolerance = PRECISE_TURN_TOLERANCE_DEG if stop_short else TURN_TOLERANCE_DEG
     while True:
         # 制動後の車体位置と向きから、次の旋回が必要かを見直す。
@@ -722,6 +776,7 @@ def _move_carrying(robot, read, state, table, inset, target, *, stop_short=0.0):
                 if stop_short:
                     return state
                 raise RuntimeError("机の端に近く、運搬中に安全に旋回できません。")
+            require_clear(state.position, state.heading_deg, turn_to=heading)
             speed = TURN_SPEED if attempt == 0 else CARRY_CORRECTION_TURN_SPEED_MMPS
             state = _turn_toward(robot, read, state, table, inset, heading, tolerance=tolerance, speed=speed)
 
@@ -733,16 +788,27 @@ def _move_carrying(robot, read, state, table, inset, target, *, stop_short=0.0):
             if stop_short:
                 return state
             raise RuntimeError("運搬中に前方の余裕が足りなくなりました。")
+        require_clear(state.position, state.heading_deg, distance=step + STOP_MARGIN_MM)
         state = _advance_step(robot, read, state, step)
 
 
-def _carry_leg_is_clear(table, inset, position, heading, destination):
+def _carry_leg_is_clear(table, inset, position, heading, destination, *, motion_is_clear=None):
     if dist(position, destination) <= MIN_STEP_MM:
-        return _carry_pose_is_clear(table, inset, position, heading)
+        return _carry_pose_is_clear(table, inset, position, heading) and (
+            motion_is_clear is None or motion_is_clear(position, heading)
+        )
     arrival_heading = _bearing(position, destination)
     end = _ahead(destination, arrival_heading, STOP_MARGIN_MM)
-    return (_carry_turn_is_clear(table, inset, position, heading, arrival_heading)
-            and _carry_pose_is_clear(table, inset, end, arrival_heading))
+    return (
+        _carry_turn_is_clear(table, inset, position, heading, arrival_heading)
+        and _carry_pose_is_clear(table, inset, end, arrival_heading)
+        and (
+            motion_is_clear is None or (
+                motion_is_clear(position, heading, turn_to=arrival_heading)
+                and motion_is_clear(position, arrival_heading, distance=dist(position, end))
+            )
+        )
+    )
 
 
 def _carry_turn_is_clear(table, inset, position, heading, target_heading):
@@ -761,6 +827,17 @@ def _carry_pose_is_clear(table, inset, position, heading):
 def _has_put_down_room(table, inset, position, heading):
     retreat = _ahead(position, heading, -(PUT_DOWN_BACKOFF_MM + STOP_MARGIN_MM))
     return min(table.clearances(retreat)) > inset
+
+
+def _delivery_site_is_clear(table, inset, position, heading, motion_is_clear):
+    return _has_put_down_room(table, inset, position, heading) and (
+        motion_is_clear is None or (
+            motion_is_clear(position, heading)
+            and motion_is_clear(
+                position, heading, distance=-PUT_DOWN_BACKOFF_MM - STOP_MARGIN_MM, carrying=False
+            )
+        )
+    )
 
 
 def _ahead(position, heading, distance):
