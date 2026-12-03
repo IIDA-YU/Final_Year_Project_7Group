@@ -61,7 +61,7 @@ class DriveMap:
         self._route_claimed = False
         self._camera_on = False
         self._cube_frame = None
-        self._status = "Set Goal on map, then turn camera ON"
+        self._status = "Click the map to set Goal and start"
 
     def set_cube_point(self, name, point):
         with self._lock:

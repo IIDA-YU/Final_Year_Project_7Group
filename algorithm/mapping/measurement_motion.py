@@ -10,9 +10,10 @@ from algorithm.mapping.measurement_geometry import angle_error, position_on_axis
 # 添付の計測プログラムと同じ暫定値。実機の校正値が分かったら変更する。
 SENSOR_FORWARD_MM = 17.5
 APPROACH_SPEED = 30.0
-TRAVEL_SPEED = 45.0
+TRAVEL_SPEED = 90.0
 TRAVEL_SLOW_SPEED = 22.0
-TRAVEL_SLOW_ZONE_MM = 25.0
+TRAVEL_SLOW_ZONE_MM = 40.0
+TRAVEL_LOOKAHEAD_MM = 45.0 / 0.22
 COMMAND_INTERVAL_SECONDS = 0.06
 HEADING_GAIN = 1.2
 MAX_HEADING_ERROR_DEG = 18.0
@@ -23,7 +24,7 @@ MAX_DETECTION_HEADING_ERROR_DEG = 6.0
 MAX_BRACKET_MM = 15.0
 MAX_BRACKET_SECONDS = 0.35
 
-TURN_SPEED = 22.0
+TURN_SPEED = 44.0
 TURN_SLOW_SPEED = 10.0
 TURN_LEAD_SECONDS = 0.04
 TURN_FINAL_TOLERANCE_DEG = 1.5
@@ -77,7 +78,7 @@ class MeasurementMotion:
         max_cross = 35.0 if reverse else 42.0
         overrun = 25.0 if reverse else 35.0
         max_bias = 3.0 if reverse else 9.0
-        lookahead = 130.0 if reverse else TRAVEL_SPEED / 0.22
+        lookahead = 130.0 if reverse else TRAVEL_LOOKAHEAD_MM
         deadline = monotonic() + max(8.0, 5.0 + 3.0 * distance / TRAVEL_SPEED)
 
         try:

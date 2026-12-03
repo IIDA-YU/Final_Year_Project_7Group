@@ -28,7 +28,7 @@ from algorithm.mapped_driving import (
     deliver_cube_at_goal,
     drop_cube_in_place,
 )
-from algorithm.mapping.corner_calibration import calibrate_at_corner, corner_start_pose
+from algorithm.mapping.corner_calibration import calibrate_at_corner
 from algorithm.mapping.drive_limits import rotate_point
 from algorithm.mapping.drive_map import PAWN_MERGE_DISTANCE_MM
 from algorithm.pawn_avoidance import (
@@ -42,6 +42,8 @@ from algorithm.pawn_avoidance import (
 )
 from algorithm.pawn_confirmation import PawnConfirmation
 from algorithm.table_roaming import (
+    BRAKE_SECONDS,
+    TURN_SPEED,
     angle_difference,
     drive_in_background,
     turn_in_place,
@@ -55,15 +57,16 @@ from camera.pawn_detection import (
 
 
 # 走行速度・歩幅（探索と遠距離接近は速く、近距離接近は慎重に）
-ROAM_SPEED_MMPS = 55.0
+ROAM_SPEED_MMPS = 110.0
 ROAM_STEP_DISTANCE_MM = 90.0
-FORWARD_SPEED_MMPS = 42.0
-FAR_APPROACH_SPEED_MMPS = 48.0
+FORWARD_SPEED_MMPS = 84.0
+FAR_APPROACH_SPEED_MMPS = 96.0
 FAR_APPROACH_STEP_MM = 65.0
 FAR_APPROACH_SWITCH_MM = 300.0
 PICKUP_APPROACH_SPEED_MMPS = 26.0
 PICKUP_APPROACH_STEP_MM = 28.0
-CARRY_FORWARD_SPEED_MMPS = 32.0
+CARRY_FORWARD_SPEED_MMPS = 64.0
+SLOW_FORWARD_SPEED_MMPS = 32.0
 ESCAPE_SPEED_MMPS = 28.0
 ESCAPE_DISTANCE_MM = 55.0
 ESCAPE_TIMEOUT_SECONDS = 3.0
@@ -84,7 +87,8 @@ PAWN_CUBE_MIN_SEP_MM = 68.0  # ポーンとCubeがこれ未満だと持ち上げ
 # その場360°スキャン設定（画角約55°なので55°刻み×7視点で全周カバー）
 SCAN_STEP_DEG = 55.0
 SCAN_MAX_STEPS = 7
-SCAN_TURN_SPEED = 38.0
+ROAM_TURN_SPEED = 2 * TURN_SPEED
+SCAN_TURN_SPEED = 76.0
 SCAN_FRAME_TIMEOUT_SEC = 0.75
 SCAN_EDGE_SKIP_MM = 135.0  # 机の外側すぐそばを向いている角度は静止待ちをスキップ
 
@@ -129,7 +133,7 @@ OBSTACLE_MARK_RADIUS_MM = 38.0
 MAX_ALT_TURN_DEG = 220.0
 
 
-def drive_with_pheromones(robot, drive_map, pheromone_field, *, pawn_camera=None):
+def drive_with_pheromones(robot, drive_map, pheromone_field, *, corner, pawn_camera=None):
     def drive(robot, read):
         try:
             _navigate(
@@ -137,6 +141,7 @@ def drive_with_pheromones(robot, drive_map, pheromone_field, *, pawn_camera=None
                 read,
                 drive_map,
                 pheromone_field,
+                corner=corner,
                 pawn_camera=pawn_camera,
             )
         except RuntimeError:
@@ -149,13 +154,9 @@ def drive_with_pheromones(robot, drive_map, pheromone_field, *, pawn_camera=None
     return drive_in_background(robot, drive)
 
 
-def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
+def _navigate(robot, read, drive_map, pheromone_field, *, corner, pawn_camera=None):
     table = drive_map.table
     inset = MIN_SENSOR_CLEARANCE_MM + drive_map.sensor_forward_mm + TURN_MARGIN_MM
-    default_corner_pos, front_heading, _, _, _ = corner_start_pose(
-        table, inset, drive_map.sensor_forward_mm
-    )
-    home_pos = default_corner_pos
     patrol_points = _build_patrol_points(table, inset)
 
     tx = 0.0
@@ -209,10 +210,10 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
     def _init_from_state(state):
         nonlocal tx, ty, rotation, initialized, initial_raw_pos, pose_frame
         initial_raw_pos = state.position
-        rotation = front_heading - state.heading_deg
+        rotation = corner.heading_deg - state.heading_deg
         rx, ry = rotate_point(state.position, rotation)
-        tx = default_corner_pos[0] - rx
-        ty = default_corner_pos[1] - ry
+        tx = corner.position[0] - rx
+        ty = corner.position[1] - ry
         pose_frame = state.pose_frame
         initialized = True
 
@@ -394,22 +395,20 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
 
     # --- 起動前：動き出す前に角の3点タッチで現在地・角度を合わせ、自律探索を開始 ---
     drive_map.set_status("Calibrating at table corner...")
-    calibrated_home = calibrate_at_corner(
+    home_pos = calibrate_at_corner(
         robot,
         read_for_calibration,
         adjust_map_transform,
         drive_map,
         inset,
-        get_target_pos=lambda: (
-            align_position(initial_raw_pos)
-            if initial_raw_pos is not None
-            else default_corner_pos
-        ),
-        pawns=(),
+        corner=corner,
+        get_target_pos=lambda: align_position(initial_raw_pos),
+        pawns=drive_map.pawn_positions(),
         initial=True,
     )
-    if calibrated_home is not None:
-        home_pos = calibrated_home
+    if home_pos is None:
+        raise RuntimeError("初期位置を確定できませんでした。選んだ角とCozmoの位置・向きを確認してください。")
+    pheromone_field.set_start(*home_pos)
 
     flush_vision_after_special_action(restore_pawn_head=True)
     state = read_aligned()
@@ -965,6 +964,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     adjust_map_transform,
                     drive_map,
                     inset,
+                    corner=corner,
                     get_target_pos=lambda: home_pos,
                     pawns=pawns,
                     initial=False,
@@ -1447,6 +1447,7 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
                     adjust_map_transform,
                     drive_map,
                     inset,
+                    corner=corner,
                     get_target_pos=lambda: home_pos,
                     pawns=pawns,
                     initial=False,
@@ -1550,7 +1551,8 @@ def _navigate(robot, read, drive_map, pheromone_field, *, pawn_camera=None):
             direction, turn_angle = turn_plan
             try:
                 state = turn_in_place(
-                    robot, read_turn, state, direction, turn_angle
+                    robot, read_turn, state, direction, turn_angle,
+                    speed=ROAM_TURN_SPEED,
                 )
             except _VisionPause as pause:
                 state = _wait_for_vision(
@@ -2315,7 +2317,7 @@ def _advance_step(
     start_clearance = min(table.clearances(start_pos))
     checkpoint = state.position
     next_check = 0.0
-    moving = False
+    current_speed = 0.0
     moved_any = False
     front_extent = CARRY_FRONT_MM if carrying else FRONT_MM
     close_cube_thresh = CUBE_CLOSE_CLEARANCE_MM + (
@@ -2336,12 +2338,13 @@ def _advance_step(
                 keep_lift=carrying,
             )
             checkpoint = state.position
-            moving = False
+            current_speed = 0.0
 
         if stop_on_cube is not None and stop_on_cube(state):
             break
 
-        if dist(state.position, start_pos) >= step_limit_mm:
+        remaining = step_limit_mm - dist(state.position, start_pos)
+        if remaining <= 0:
             break
 
         cur_clearance = min(table.clearances(state.position))
@@ -2350,6 +2353,7 @@ def _advance_step(
         )
         if edge.travel_mm <= EDGE_STOP_MARGIN_MM and cur_clearance <= start_clearance + 1.0:
             break
+        remaining = min(remaining, edge.travel_mm - EDGE_STOP_MARGIN_MM)
 
         if carrying:
             cube = _ahead(state.position, state.heading_deg, CARRY_OFFSET_MM)
@@ -2358,6 +2362,7 @@ def _advance_step(
             )
             if cube_edge.travel_mm <= STOP_MARGIN_MM:
                 break
+            remaining = min(remaining, cube_edge.travel_mm - STOP_MARGIN_MM)
 
         pawns = get_pawns()
         cubes = get_cubes()
@@ -2391,16 +2396,19 @@ def _advance_step(
             break
 
         now = monotonic()
-        if not moving:
-            robot.drive_wheels(speed, speed)
+        if not current_speed:
             next_check = now + PROGRESS_CHECK_SECONDS
-            moving = True
-            moved_any = True
         elif now >= next_check:
             if dist(state.position, checkpoint) < MIN_PROGRESS_MM:
                 raise RuntimeError("前進中にCozmoの位置が変わりません。")
             checkpoint = state.position
             next_check = now + PROGRESS_CHECK_SECONDS
+
+        next_speed = min(speed, SLOW_FORWARD_SPEED_MMPS) if remaining <= speed * BRAKE_SECONDS else speed
+        if next_speed != current_speed:
+            robot.drive_wheels(next_speed, next_speed)
+            current_speed = next_speed
+            moved_any = True
 
         state = read()
 

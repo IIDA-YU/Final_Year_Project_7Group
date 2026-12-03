@@ -41,7 +41,9 @@ class PheromoneField:
         self.save_path = Path(save_path)
 
         self._lock = Lock()
-        self._start_mm = (float(start_mm[0]), float(start_mm[1]))
+        self._start_mm = (
+            (float(start_mm[0]), float(start_mm[1])) if start_mm is not None else None
+        )
         self._goal_mm = (
             (float(goal_mm[0]), float(goal_mm[1])) if goal_mm is not None else None
         )
@@ -470,7 +472,11 @@ class PheromoneField:
             return {
                 "type": "pheromone_sync",
                 "cell_mm": self.cell_size_mm,
-                "start": [round(self._start_mm[0], 1), round(self._start_mm[1], 1)],
+                "start": (
+                    [round(self._start_mm[0], 1), round(self._start_mm[1], 1)]
+                    if self._start_mm is not None
+                    else None
+                ),
                 "goal": (
                     [round(self._goal_mm[0], 1), round(self._goal_mm[1], 1)]
                     if self._goal_mm is not None

@@ -1,6 +1,6 @@
 """走行マップ（マッピング・キューブ運搬・自律探索フェロモン統合）をOpenCVウィンドウに描画する。"""
 
-from math import cos, sin
+from math import cos, dist, radians, sin
 from time import monotonic
 
 import cv2
@@ -25,6 +25,9 @@ RECENT_TRAIL = (225, 215, 60)
 EDGE = (75, 100, 255)
 BOUNDARY = (65, 210, 245)
 ROBOT = (130, 246, 155)
+START_MARKER = (240, 200, 110)
+SELECTED_START_MARKER = (60, 225, 255)
+START_MARKER_RADIUS = 12
 PAWN = (75, 175, 255)
 START_COLOR = (90, 235, 120)
 GOAL_COLOR = (40, 210, 255)
@@ -52,6 +55,7 @@ class MapWindow:
         camera_width,
         *,
         pheromone_field=None,
+        start_corners=(),
     ):
         self.map_data = map_data
         self.pheromone_field = pheromone_field
@@ -62,6 +66,9 @@ class MapWindow:
         self.pending_cube = None
         self.projection = None
         self.click_error = None
+        self.start_corners = start_corners
+        self.selected_corner = None
+        self.start_corner_locked = False
 
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
         cv2.moveWindow(camera_window_name, 24, 60)
@@ -84,8 +91,11 @@ class MapWindow:
         if self.has_cubes:
             for name, ((left, top, right, bottom), _) in self._active_buttons().items():
                 if left <= x <= right and top <= y <= bottom:
-                    self.click_error = None
-                    self.pending_cube = None if self.pending_cube == name else name
+                    if self.start_corners and self.selected_corner is None:
+                        self.click_error = "Choose a numbered start position first"
+                    else:
+                        self.click_error = None
+                        self.pending_cube = None if self.pending_cube == name else name
                     self.last_refresh = None
                     return
 
@@ -100,6 +110,18 @@ class MapWindow:
                 self.pending_cube = None
                 self.last_refresh = None
                 return
+
+            if self.start_corners and not self.start_corner_locked:
+                nearest = min(self.start_corners, key=lambda corner: dist(point, corner.position))
+                if dist(point, nearest.position) * scale <= START_MARKER_RADIUS:
+                    self.selected_corner = nearest
+                    self.click_error = None
+                    self.last_refresh = None
+                    return
+                if self.selected_corner is None:
+                    self.click_error = "Choose a numbered start position first"
+                    self.last_refresh = None
+                    return
 
             # モード3ではマップ左クリックだけで直接 Goal を指定できる
             if self.pheromone_field is not None:
@@ -144,6 +166,16 @@ class MapWindow:
             else (self.cube_points, None)
         )
 
+        start_corners = self.start_corners
+        if self.start_corner_locked:
+            start_corners = (self.selected_corner,)
+        elif start_corners:
+            status = (
+                "Click a numbered start position"
+                if self.selected_corner is None
+                else f"Start {self.selected_corner.number}: align Cozmo, then set Goal"
+            )
+
         image, self.projection = _render_map(
             trail,
             edges,
@@ -156,6 +188,8 @@ class MapWindow:
             pending_cube=self.pending_cube,
             status=self.click_error or status,
             buttons=self._active_buttons(),
+            start_corners=start_corners,
+            selected_corner=self.selected_corner,
         )
         cv2.imshow(WINDOW_NAME, image)
         self.last_refresh = now
@@ -201,6 +235,8 @@ def _render_map(
     pending_cube=None,
     status=None,
     buttons=CUBE_BUTTONS,
+    start_corners=(),
+    selected_corner=None,
 ):
     has_pheromone = pheromone_snap is not None
     has_cubes = cube_points is not None
@@ -278,6 +314,15 @@ def _render_map(
     for edge in edges:
         cv2.drawMarker(image, to_pixel(edge), EDGE, cv2.MARKER_TILTED_CROSS, 14, 2)
 
+    for corner in start_corners:
+        center_x, center_y = to_pixel(corner.position)
+        heading = radians(corner.heading_deg)
+        tip = (center_x + round(28 * cos(heading)), center_y - round(28 * sin(heading)))
+        color = SELECTED_START_MARKER if corner == selected_corner else START_MARKER
+        cv2.arrowedLine(image, (center_x, center_y), tip, color, 2, cv2.LINE_AA)
+        cv2.circle(image, (center_x, center_y), START_MARKER_RADIUS, color, cv2.FILLED, cv2.LINE_AA)
+        _text(image, str(corner.number), (center_x - 4, center_y + 5), BACKGROUND)
+
     # 発見キューブ (Start) と運搬先 (Goal) の描画・下部ボタン
     if has_cubes:
         plot = image[PLOT_TOP:PLOT_BOTTOM + 1]
@@ -344,7 +389,7 @@ def _render_map(
     else:
         title = "Cozmo Map"
     _text(image, title, (16, 28), TEXT, 0.60)
-    if pose is None:
+    if pose is None and not start_corners:
         _text(image, "Waiting for robot position...", (80, 234), TEXT)
 
     if has_pheromone:
@@ -362,7 +407,7 @@ def _render_map(
         _text(image, "Pawn", (302, 449), PAWN)
         _text(
             image,
-            "L-Click: Goal  |  H: Home  |  X: Clear  |  C: Cam",
+            "L-Click: Goal  |  H: Home  |  X: Clear",
             (16, 474),
             TEXT,
             0.41,

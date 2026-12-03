@@ -6,7 +6,7 @@ from typing import Optional
 
 @dataclass
 class TelecomConfig:
-    robot_id: str = "Cozmo-A"
+    robot_id: str = "Cozmo-B"
     listen_port: int = 50007
     bt_channel: int = 22
 

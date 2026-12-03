@@ -11,7 +11,7 @@ from algorithm.mapping.drive_limits import rotate_point
 PAWN_HEIGHT_MM = 28.0
 PAWN_DIAMETER_MM = 26.0
 PAWN_RADIUS_MM = PAWN_DIAMETER_MM / 2
-PAWN_VIEW_HEAD_ANGLE_RAD = radians(-12)
+PAWN_VIEW_HEAD_ANGLE_RAD = radians(-8)
 MAX_FRAME_AGE_SECONDS = 1.0
 MAX_PAWN_DEPTH_MM = 350.0   # 遠距離は単眼推定の誤差が大きいため除外する
 SAME_FRAME_MERGE_MM = 55.0  # 同一フレーム内の重複ボックスを1点にまとめる

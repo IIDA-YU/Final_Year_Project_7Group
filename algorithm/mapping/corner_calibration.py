@@ -1,5 +1,6 @@
 """机の角（正面の辺2点＋左側の辺1点）に段差センサーを当てて位置と角度を補正する。"""
 
+from dataclasses import dataclass
 from math import atan2, degrees, dist
 from time import monotonic
 
@@ -12,7 +13,7 @@ from algorithm.pawn_avoidance import HALF_WIDTH_MM, PAWN_CLEARANCE_MM
 PREFERRED_CORNER_MARGIN_MM = 150.0
 MIN_CORNER_EXTRA_MM = 45.0
 SAFE_TARGET_EXTRA_MM = 25.0
-MAX_RETURN_SHIFT_MM = 120.0
+MAX_EDGE_SHIFT_MM = 120.0
 MAX_ANGLE_CORRECTION_DEG = 25.0
 FRONT_SECOND_BACKOFF_MM = 75.0
 FRONT_LATERAL_STEP_MM = 70.0
@@ -24,21 +25,37 @@ FINAL_ADJUST_DEADBAND_MM = 5.0
 MAX_FINAL_ADJUST_MM = 45.0
 
 
-def corner_start_pose(table, inset_mm, sensor_forward_mm):
-    """基準辺（u_max）と左辺（v_max）の角から内側へ入った開始位置・方位・後退量を返す。"""
+@dataclass(frozen=True)
+class CornerStart:
+    number: int
+    position: tuple[float, float]
+    heading_deg: float
+    front_edge_mm: float
+    left_edge_mm: float
+    margin_mm: float
+
+
+def corner_start_poses(table, inset_mm):
+    """各角の内側に、正面辺に対して外向きの初期姿勢を1つずつ作る。"""
     max_half = min(table.width, table.depth) / 2.0 - 10.0
+    if max_half <= inset_mm + SAFE_TARGET_EXTRA_MM:
+        raise ValueError("机が狭いため、四隅に安全な初期位置を設定できません。")
     min_margin = inset_mm + MIN_CORNER_EXTRA_MM
-    margin = min(PREFERRED_CORNER_MARGIN_MM, max_half)
-    margin = max(min_margin, margin) if max_half >= min_margin else max(inset_mm + 15.0, max_half)
+    margin = min(max_half, max(PREFERRED_CORNER_MARGIN_MM, min_margin))
 
-    start_u = table.u_max - margin
-    start_v = table.v_max - margin
-    start_pos = rotate_point((start_u, start_v), table.angle_deg)
-
-    front_heading = table.angle_deg
-    left_heading = _wrap_deg(table.angle_deg + 90.0)
-    backoff_mm = max(inset_mm + 20.0, margin - sensor_forward_mm)
-    return start_pos, front_heading, left_heading, backoff_mm, margin
+    # 各初期方位を基準にすると、正面と左の辺はどちらも座標の最大側にある。
+    edge_limits = (
+        (table.u_max, table.v_max),
+        (table.v_max, -table.u_min),
+        (-table.u_min, -table.v_min),
+        (-table.v_min, table.u_max),
+    )
+    corners = []
+    for index, (front_edge, left_edge) in enumerate(edge_limits):
+        heading = _wrap_deg(table.angle_deg + 90.0 * index)
+        position = rotate_point((front_edge - margin, left_edge - margin), heading)
+        corners.append(CornerStart(index + 1, position, heading, front_edge, left_edge, margin))
+    return tuple(corners)
 
 
 def clamp_safe_target(point, table, inset_mm):
@@ -57,23 +74,24 @@ def calibrate_at_corner(
     drive_map,
     inset_mm,
     *,
+    corner,
     get_target_pos=None,
     pawns=(),
     initial=False,
 ):
     """
-    正面の辺2点（u_max）で角度とu方向を補正し、左の辺1点（v_max）でv方向を補正して、
+    選んだ角の正面の辺2点と左の辺1点で、角度と位置を補正して、
     目標位置（起動時は手置き位置）と正面方位へ整列する。
     成功時は確定した目標位置 (x, y)、スキップ時は None を返す。
     """
     table = drive_map.table
-    default_pos, front_heading, left_heading, backoff_mm, margin = corner_start_pose(
-        table, inset_mm, drive_map.sensor_forward_mm
-    )
+    front_heading = corner.heading_deg
+    left_heading = _wrap_deg(front_heading + 90.0)
     right_heading = _wrap_deg(front_heading - 90.0)
+    backoff_mm = max(inset_mm + 20.0, corner.margin_mm - drive_map.sensor_forward_mm)
 
     def current_target():
-        raw_target = default_pos if get_target_pos is None else get_target_pos()
+        raw_target = corner.position if get_target_pos is None else get_target_pos()
         return clamp_safe_target(raw_target, table, inset_mm)
 
     state = read_mapped()
@@ -82,7 +100,7 @@ def calibrate_at_corner(
         return None
 
     if pawns and _pawns_block_corner_calibration(
-        state.position, table, margin, pawns
+        state.position, corner, pawns
     ):
         print("⚠️ 角付近にポーンがあるため3点タッチ位置補正をスキップします。")
         return None
@@ -91,7 +109,7 @@ def calibrate_at_corner(
     motion = MeasurementMotion(robot, read_mapped)
 
     phase = "起動前" if initial else "帰還時"
-    print(f"🧭 [{phase}] 机の角（正面2点→左1点）で位置・角度を補正します...")
+    print(f"🧭 [{phase}] 初期位置{corner.number}の角（正面2点→左1点）で位置・角度を補正します...")
 
     # --- 1. 正面の辺 1点目 (p1) ---
     if abs(angle_error(front_heading, state.heading_deg)) > 1.5:
@@ -108,29 +126,28 @@ def calibrate_at_corner(
     _wait_still(read_mapped, 0.25)
 
     # --- 2. p2→p1 の向きから角度ズレ (d_rot) を計算して補正 ---
-    d_rot = 0.0
-    if dist(p1, p2) >= 40.0:
-        measured_v_deg = degrees(atan2(p1[1] - p2[1], p1[0] - p2[0]))
-        d_rot = angle_error(left_heading, measured_v_deg)
-        if abs(d_rot) > MAX_ANGLE_CORRECTION_DEG:
-            print(
-                f"⚠️ 角度ズレ({d_rot:+.1f}°)が大きすぎるため誤検知とみなし角度補正をスキップします。"
-            )
-            d_rot = 0.0
-        elif abs(d_rot) > 0.3:
-            adjust_map_transform(d_rot=d_rot, pivot_mapped=p2)
+    measured_v_deg = degrees(atan2(p1[1] - p2[1], p1[0] - p2[0]))
+    d_rot = angle_error(left_heading, measured_v_deg)
+    if dist(p1, p2) < 40.0 or abs(d_rot) > MAX_ANGLE_CORRECTION_DEG:
+        print("⚠️ 正面の2点から机の辺の向きを確定できませんでした。")
+        if initial:
+            motion.move(read_mapped().heading_deg, -CLIFF_CLEAR_BACKOFF_MM)
+            return None
+        d_rot = 0.0
+    elif abs(d_rot) > 0.3:
+        adjust_map_transform(d_rot=d_rot, pivot_mapped=p2)
 
     # --- 3. 角度補正後の p2 から正面方向 (u) のズレを補正 ---
-    u_meas, _ = rotate_point(p2, -table.angle_deg)
-    du = table.u_max - u_meas
-    if not initial and abs(du) > MAX_RETURN_SHIFT_MM:
+    u_meas, _ = rotate_point(p2, -front_heading)
+    du = corner.front_edge_mm - u_meas
+    if abs(du) > MAX_EDGE_SHIFT_MM:
         print(
             f"⚠️ 正面辺のズレ({du:+.1f}mm)が大きすぎるため誤検知とみなし補正を中断します。"
         )
         motion.move(read_mapped().heading_deg, -backoff_mm)
         return None
 
-    dx_u, dy_u = rotate_point((du, 0.0), table.angle_deg)
+    dx_u, dy_u = rotate_point((du, 0.0), front_heading)
     adjust_map_transform(dx=dx_u, dy=dy_u)
 
     # まず今の向きのまま段差から安全に離脱し、正しい正面方位へ向き直してから目標ラインへ下がる
@@ -139,8 +156,8 @@ def calibrate_at_corner(
     motion.rotate_to(front_heading)
 
     target_pos = current_target()
-    u_target, _ = rotate_point(target_pos, -table.angle_deg)
-    u_now, _ = rotate_point(_wait_still(read_mapped, 0.15).position, -table.angle_deg)
+    u_target, _ = rotate_point(target_pos, -front_heading)
+    u_now, _ = rotate_point(_wait_still(read_mapped, 0.15).position, -front_heading)
     delta_u = u_target - u_now
     if abs(delta_u) > 3.0:
         motion.move(front_heading, delta_u, position_tolerance=2.0)
@@ -149,10 +166,10 @@ def calibrate_at_corner(
     motion.rotate_to(left_heading)
     left_edge = _adjust_sensor_offset(motion.probe(left_heading), left_heading, sensor_delta)
     _wait_still(read_mapped, 0.25)
-    _, v_meas = rotate_point(left_edge, -table.angle_deg)
-    dv = table.v_max - v_meas
+    _, v_meas = rotate_point(left_edge, -front_heading)
+    dv = corner.left_edge_mm - v_meas
 
-    if not initial and abs(dv) > MAX_RETURN_SHIFT_MM:
+    if abs(dv) > MAX_EDGE_SHIFT_MM:
         print(
             f"⚠️ 左辺のズレ({dv:+.1f}mm)が大きすぎるため誤検知とみなしv方向補正を中断します。"
         )
@@ -160,13 +177,13 @@ def calibrate_at_corner(
         motion.rotate_to(front_heading)
         return None
 
-    dx_v, dy_v = rotate_point((0.0, dv), table.angle_deg)
+    dx_v, dy_v = rotate_point((0.0, dv), front_heading)
     adjust_map_transform(dx=dx_v, dy=dy_v)
 
     # 完全に確定した目標位置 (u_target, v_target) のラインまで後退する
     target_pos = current_target()
-    u_target, v_target = rotate_point(target_pos, -table.angle_deg)
-    _, v_after_probe = rotate_point(_wait_still(read_mapped, 0.15).position, -table.angle_deg)
+    u_target, v_target = rotate_point(target_pos, -front_heading)
+    _, v_after_probe = rotate_point(_wait_still(read_mapped, 0.15).position, -front_heading)
     retreat_v = max(inset_mm + 15.0, v_after_probe - v_target)
     motion.move(left_heading, -retreat_v, position_tolerance=2.0)
 
@@ -185,22 +202,22 @@ def calibrate_at_corner(
             motion.move(heading_to_target, move_dist, position_tolerance=2.0)
         motion.rotate_to(front_heading)
     else:
-        u_final, _ = rotate_point(pos_now, -table.angle_deg)
+        u_final, _ = rotate_point(pos_now, -front_heading)
         u_err = u_target - u_final
         if FINAL_ADJUST_DEADBAND_MM < abs(u_err) <= MAX_FINAL_ADJUST_MM:
             motion.move(front_heading, u_err, position_tolerance=2.0)
             motion.rotate_to(front_heading)
 
     final_state = _wait_still(read_mapped, 0.15)
-    u_end, v_end = rotate_point(final_state.position, -table.angle_deg)
+    u_end, v_end = rotate_point(final_state.position, -front_heading)
     err_mm = dist(final_state.position, target_pos)
     print(
         f"✅ [{phase}] 位置・角度補正完了: "
         f"角度 {d_rot:+.1f}° / 正面 {du:+.1f}mm / 左 {dv:+.1f}mm"
     )
     print(
-        f"   現在地: 正面辺から {table.u_max - u_end:.0f}mm / "
-        f"左辺から {table.v_max - v_end:.0f}mm (目標との誤差 {err_mm:.1f}mm)"
+        f"   現在地: 正面辺から {corner.front_edge_mm - u_end:.0f}mm / "
+        f"左辺から {corner.left_edge_mm - v_end:.0f}mm (目標との誤差 {err_mm:.1f}mm)"
     )
     return target_pos
 
@@ -223,18 +240,19 @@ def _adjust_sensor_offset(edge_point, heading_deg, sensor_delta_mm):
     )
 
 
-def _pawns_block_corner_calibration(position, table, margin, pawns):
+def _pawns_block_corner_calibration(position, corner, pawns):
     """現在地→正面辺(2点分)、後退後→左辺の移動帯にポーンがあるか調べる。"""
-    u_cur, v_cur = rotate_point(position, -table.angle_deg)
-    u_after_back = table.u_max - margin
+    u_cur, v_cur = rotate_point(position, -corner.heading_deg)
+    u_after_back = corner.front_edge_mm - corner.margin_mm
+    left_target = corner.left_edge_mm - corner.margin_mm
     corridor_half = HALF_WIDTH_MM + PAWN_CLEARANCE_MM + PAWN_CORRIDOR_MARGIN_MM
 
     for pawn in pawns:
-        pu, pv = rotate_point(pawn, -table.angle_deg)
-        if min(u_cur, u_after_back) - 40.0 <= pu <= table.u_max + 20.0:
+        pu, pv = rotate_point(pawn, -corner.heading_deg)
+        if min(u_cur, u_after_back) - 40.0 <= pu <= corner.front_edge_mm + 20.0:
             if (v_cur - FRONT_LATERAL_STEP_MM - corridor_half) <= pv <= (v_cur + corridor_half):
                 return True
-        if min(v_cur - FRONT_LATERAL_STEP_MM, table.v_max - margin) - 40.0 <= pv <= table.v_max + 20.0:
+        if min(v_cur - FRONT_LATERAL_STEP_MM, left_target) - 40.0 <= pv <= corner.left_edge_mm + 20.0:
             if abs(pu - u_after_back) <= corridor_half:
                 return True
     return False

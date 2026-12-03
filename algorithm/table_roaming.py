@@ -22,6 +22,7 @@ TURN_TIMEOUT_SECONDS = 6.0
 MAX_TURNS_PER_CORNER = 5
 HEADING_MARGIN_DEG = 28.0
 TURN_TOLERANCE_DEG = 3.0
+TURN_SLOW_ZONE_DEG = 18.0
 TURN_ANGLES = (125, 90, 180, 135, 150, 60, 75, 45)
 
 
@@ -181,8 +182,9 @@ def turn_in_place(
     previous_heading = state.heading_deg
     turned = 0.0
     deadline = monotonic() + TURN_TIMEOUT_SECONDS
-    speed *= direction
-    robot.drive_wheels(-speed, speed)
+    target = angle - tolerance
+    current_speed = min(speed, TURN_SPEED) if target <= TURN_SLOW_ZONE_DEG else speed
+    robot.drive_wheels(-direction * current_speed, direction * current_speed)
 
     try:
         while True:
@@ -193,10 +195,14 @@ def turn_in_place(
             change = angle_difference(state.heading_deg, previous_heading)
             turned += direction * change
             previous_heading = state.heading_deg
-            if turned >= angle - tolerance:
+            remaining = target - turned
+            if remaining <= 0:
                 break
             if turned < -15.0 or monotonic() >= deadline:
                 raise RuntimeError("指定した方向・角度へ旋回できませんでした。")
+            if current_speed > TURN_SPEED and remaining <= TURN_SLOW_ZONE_DEG:
+                current_speed = TURN_SPEED
+                robot.drive_wheels(-direction * current_speed, direction * current_speed)
     finally:
         robot.drive_wheels(0.0, 0.0)
     return wait_for_braking(read, require_clear=True)
