@@ -50,7 +50,7 @@ class LearningDataDetector:
     def detect_and_draw(self, image, *, cube_boxes=None, on_pawns=None):
         """Pillow画像を受け取り、検知枠付きの新しい画像を返す。"""
         # 受信した画像は変更せず、描画用の画像を別に作る。
-        source = image.convert("RGB")
+        source = image if image.mode == "RGB" else image.convert("RGB")
         frame = source.copy()
         draw = ImageDraw.Draw(frame)
 

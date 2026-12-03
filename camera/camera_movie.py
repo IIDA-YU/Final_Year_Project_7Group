@@ -1,6 +1,7 @@
 """Cozmoのカラー映像に物体の検知枠を重ね、露光を調整して表示する。"""
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import sys
 import time
@@ -35,14 +36,20 @@ def show_camera(
     telecom_config=None,
     *,
     map_data=None,
+    head_angle=None,
     pawn_camera=None,
     pheromone_field=None,
 ):
     """映像・走行・マップ表示・キューブ検知・ポーン検知・フェロモン通信を管理する。"""
-    from camera.learning_data_check import LearningDataDetector
+    def load_detector():
+        from camera.learning_data_check import LearningDataDetector
+
+        return LearningDataDetector()
 
     resources = ExitStack()
     camera_resources = ExitStack()
+    drive_resources = ExitStack()
+    loader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ModelLoader")
     map_window = None
     comm_session = None
     # モード2・統合モード3ともに DriveMap を使っていれば CubeFrame を記録する。
@@ -59,14 +66,16 @@ def show_camera(
         pose = capture_camera_pose(client) if pawn_camera is not None else None
         images.append((received_at, image.copy(), angles, pose))
 
-    detected_frame = Image.new("RGB", DISPLAY_SIZE, (20, 25, 36))
-    ImageDraw.Draw(detected_frame).text(
+    waiting_frame = Image.new("RGB", DISPLAY_SIZE, (20, 25, 36))
+    ImageDraw.Draw(waiting_frame).text(
         (20, 220),
         "Waiting for Cozmo camera...",
         fill="white",
     )
+    detected_frame = waiting_frame
     processed_at = None
     last_status = None
+    camera_lost = False
 
     try:
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
@@ -80,6 +89,18 @@ def show_camera(
                 DISPLAY_SIZE[0],
                 pheromone_field=pheromone_field,
             )
+        # 最初の描画をOpenCVに処理させてから、モデルとCozmoの準備を進める。
+        if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q"), 27):
+            return
+        print("学習済みモデルを読み込んでいます。")
+        model = loader.submit(load_detector)
+        detector = None
+        if cube_map is not None:
+            read_calibration = getattr(robot, "read_camera_calibration", None)
+            if read_calibration is not None:
+                read_calibration(timeout=2.0)
+        if head_angle is not None:
+            robot.set_head_angle(head_angle)
         if telecom_config is not None:
             comm_session = resources.enter_context(
                 EncounterCommSession(
@@ -90,8 +111,6 @@ def show_camera(
                     pheromone_field=pheromone_field,
                 )
             )
-        print("学習済みモデルを読み込んでいます。")
-        detector = LearningDataDetector()
         adjustment = CameraAdjustment(robot)
         event = pycozmo.event.EvtNewRawCameraImage
         handler = robot.add_handler(event, receive_image)
@@ -117,17 +136,21 @@ def show_camera(
             )
 
         while True:
+            if detector is None and model.done():
+                detector = model.result()
             now = time.monotonic()
             received_at, image, angles, pose = (
                 images[-1] if images else (started_at, None, None, None)
             )
-            if now - received_at > IMAGE_TIMEOUT:
-                raise RuntimeError(
-                    "カメラ画像を受信できません。"
-                    "Cozmoとの接続を確認してください。"
-                )
+            frame_missing = now - received_at > IMAGE_TIMEOUT
+            if frame_missing and not camera_lost:
+                drive_resources.close()
+                if cube_map is not None and processed_at is not None:
+                    cube_map.set_status("Paused. Camera feed was interrupted")
+                print("カメラ画像を受信できません。Cozmoとの接続を確認してください。")
+            camera_lost = frame_missing
 
-            if image is not None and received_at != processed_at:
+            if not camera_lost and detector is not None and image is not None and received_at != processed_at:
                 adjustment.update(image, received_at)
                 frame = prepare_color_frame(image).resize(
                     DISPLAY_SIZE,
@@ -164,13 +187,13 @@ def show_camera(
                     )
                 processed_at = received_at
 
-            frame = detected_frame.copy()
+            frame = (waiting_frame if camera_lost else detected_frame).copy()
             if comm_session is not None:
                 comm_session.draw_on_image(frame)
             frame = draw_battery(frame, robot.battery_voltage)
             cv2.imshow(WINDOW_NAME, np.asarray(frame)[:, :, ::-1])
 
-            status = adjustment.status_text
+            status = "Waiting for camera" if camera_lost else adjustment.status_text
             if status != last_status:
                 cv2.setWindowTitle(WINDOW_NAME, f"{WINDOW_NAME} | {status}")
                 last_status = status
@@ -201,8 +224,8 @@ def show_camera(
             if adjustment.handle_key(key):
                 print(adjustment.status_text)
 
-            if drive is not None and goal_ready and processed_at is not None:
-                resources.enter_context(drive(robot))
+            if drive is not None and goal_ready and processed_at is not None and not camera_lost:
+                drive_resources.enter_context(drive(robot))
                 drive = None
 
     finally:
@@ -218,9 +241,11 @@ def show_camera(
                 print(f"フェロモンの保存に失敗しました: {exc}", file=sys.stderr)
 
         cleanup_steps = (
-            ("走行・マップ・相互通信の停止", resources.close),
+            ("走行の停止", drive_resources.close),
+            ("マップ・相互通信の停止", resources.close),
             ("カメラの停止", camera_resources.close),
             ("ウィンドウの終了", cv2.destroyAllWindows),
+            ("モデル読み込みの終了", loader.shutdown),
         )
 
         for label, cleanup in cleanup_steps:

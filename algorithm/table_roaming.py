@@ -6,7 +6,7 @@ import sys
 from threading import Event, Thread
 from time import monotonic
 
-from hardware.step_detection import StepDetector
+from hardware.step_detection import DriveSafetyPause, StepDetector
 
 
 FORWARD_SPEED = 60.0  # mm/s
@@ -61,11 +61,11 @@ def _drive(robot, stop_requested, drive):
                 if stop_requested.is_set():
                     raise _StopRequested
                 if state.unsafe_to_drive:
-                    raise RuntimeError("Cozmoを机の中央に置いてから再実行してください。")
+                    raise DriveSafetyPause("Cozmoが机上で走行できる状態にありません。")
                 if pose_frame is None:
                     pose_frame = state.pose_frame
                 elif state.pose_frame != pose_frame:
-                    raise RuntimeError("Cozmoの座標の基準が変わりました。")
+                    raise DriveSafetyPause("Cozmoの座標の基準が変わりました。")
                 return state
 
             try:
@@ -74,6 +74,10 @@ def _drive(robot, stop_requested, drive):
                 robot.stop_all_motors()
     except _StopRequested:
         pass
+    except DriveSafetyPause as exc:
+        if not stop_requested.is_set():
+            print(f"走行を一時停止しました。{exc}")
+            stop_requested.wait()
     except Exception as exc:
         if not stop_requested.is_set():
             print(f"机上走行を終了しました。{exc}", file=sys.stderr)
@@ -91,7 +95,7 @@ def explore_table(robot, read, *, advance=_drive_straight_until_cliff):
     """前進して段差を検知するたび、後退して別の向きに旋回する。"""
     state = read()
     if state.cliff_detected:
-        raise RuntimeError("開始位置で段差を検知しました。")
+        raise DriveSafetyPause("開始位置で段差を検知しました。")
 
     turns = []  # (旋回方向、旋回角度、旋回後の方位)
     cliff_headings = []
@@ -114,7 +118,7 @@ def explore_table(robot, read, *, advance=_drive_straight_until_cliff):
             initial_direction *= -1
 
         if len(turns) >= MAX_TURNS_PER_CORNER:
-            raise RuntimeError("同じ付近で段差検知が続いたため停止しました。")
+            raise DriveSafetyPause("同じ付近で段差検知が続いたため停止しました。")
 
         last_cliff_position = state.position
         cliff_headings.append(state.heading_deg)
@@ -136,7 +140,7 @@ def _back_up(robot, read, state, forward_start, desired_distance):
     start = state.position
     distance = min(desired_distance, _distance(start, forward_start))
     if distance < MIN_BACKUP_MM:
-        raise RuntimeError("旋回前に後退できる距離が足りません。")
+        raise DriveSafetyPause("旋回前に後退できる距離が足りません。")
 
     deadline = monotonic() + BACKUP_TIMEOUT_SECONDS
     robot.drive_wheels(-BACKUP_SPEED, -BACKUP_SPEED)
@@ -145,12 +149,12 @@ def _back_up(robot, read, state, forward_start, desired_distance):
         if _distance(state.position, start) >= distance:
             break
         if monotonic() >= deadline:
-            raise RuntimeError("後退に必要な距離へ到達できませんでした。")
+            raise DriveSafetyPause("後退に必要な距離へ到達できませんでした。")
 
     robot.stop_all_motors()
     state = wait_for_braking(read)
     if state.cliff_detected:
-        raise RuntimeError("後退後も段差を検知しています。")
+        raise DriveSafetyPause("後退後も段差を検知しています。")
     return state
 
 
@@ -172,7 +176,7 @@ def _choose_turn(heading, turns, cliff_headings, initial_direction):
             ):
                 return direction, angle
 
-    raise RuntimeError("同じ角で試せる旋回先が見つかりませんでした。")
+    raise DriveSafetyPause("同じ角で試せる旋回先が見つかりませんでした。")
 
 
 def turn_in_place(
@@ -188,7 +192,7 @@ def turn_in_place(
         while True:
             state = read()
             if state.cliff_detected:
-                raise RuntimeError("旋回中に段差を検知しました。")
+                raise DriveSafetyPause("旋回中に段差を検知しました。")
 
             change = angle_difference(state.heading_deg, previous_heading)
             turned += direction * change
@@ -196,7 +200,7 @@ def turn_in_place(
             if turned >= angle - tolerance:
                 break
             if turned < -15.0 or monotonic() >= deadline:
-                raise RuntimeError("指定した方向・角度へ旋回できませんでした。")
+                raise DriveSafetyPause("指定した方向・角度へ旋回できませんでした。")
     finally:
         robot.drive_wheels(0.0, 0.0)
     return wait_for_braking(read, require_clear=True)
@@ -208,7 +212,7 @@ def wait_for_braking(read, require_clear=False, *, return_on_cliff=False):
         state = read()
         if state.cliff_detected:
             if require_clear:
-                raise RuntimeError("旋回直後に段差を検知しました。")
+                raise DriveSafetyPause("旋回直後に段差を検知しました。")
             if return_on_cliff:
                 return state
         if monotonic() >= deadline:

@@ -9,6 +9,7 @@ from algorithm.mapping.measurement_motion import SENSOR_FORWARD_MM, MeasurementM
 from algorithm.mapping.table_bounds import TableBounds
 from algorithm.table_roaming import drive_in_background
 from data.roaming_map_files import MAP_DIRECTORY, TRAIL_INTERVAL_MM, save_roaming_map
+from hardware.step_detection import DriveSafetyPause
 
 
 BACKOFF_MM = 150.0
@@ -96,7 +97,7 @@ def measure_table(robot, map_data):
 def _measure(motion, map_data):
     start = motion.read()
     if start.cliff_detected:
-        raise RuntimeError("開始位置で段差を検知しました。机の中央付近に置いてください。")
+        raise DriveSafetyPause("開始位置で段差を検知しました。机の中央付近に置いてください。")
     initial_heading = start.heading_deg
 
     def probe(heading, label):
@@ -114,7 +115,7 @@ def _measure(motion, map_data):
     first = probe(initial_heading, "① 基準辺・片側")
     edge_depth, _ = position_on_axis(motion.read().position, reference, initial_heading)
     if edge_depth > BACKOFF_MM + MAX_BACKOFF_EXTRA_MM:
-        raise RuntimeError("①から②の後退位置へ戻るための距離が長すぎます。")
+        raise DriveSafetyPause("①から②の後退位置へ戻るための距離が長すぎます。")
     retreat = max(BACKOFF_MM, edge_depth - MAX_OUTWARD_SHIFT_MM)
     motion.move(initial_heading, -retreat)
 
@@ -158,7 +159,7 @@ def _move_lateral(motion, reference, initial_heading, offset):
     distance = direction * (offset - lateral)
     max_travel = (SIDE_STEP_MM if direction > 0 else 2 * SIDE_STEP_MM) + 30.0
     if not -LATERAL_TOLERANCE_MM <= distance <= max_travel:
-        raise RuntimeError("横移動の目標が予定の範囲を外れています。")
+        raise DriveSafetyPause("横移動の目標が予定の範囲を外れています。")
     if distance <= LATERAL_TOLERANCE_MM:
         return
 
@@ -166,9 +167,9 @@ def _move_lateral(motion, reference, initial_heading, offset):
     end_depth, end_lateral = position_on_axis(end, reference, initial_heading)
     _check_lateral_depth(end_depth)
     if abs(end_depth - depth) > 12.0 or abs(end_lateral - offset) > 12.0:
-        raise RuntimeError("横移動後の位置が目標から大きくずれています。")
+        raise DriveSafetyPause("横移動後の位置が目標から大きくずれています。")
 
 
 def _check_lateral_depth(depth):
     if not -MAX_INWARD_SHIFT_MM <= depth <= MAX_OUTWARD_SHIFT_MM:
-        raise RuntimeError("横移動の位置が②の後退ラインから大きくずれています。")
+        raise DriveSafetyPause("横移動の位置が②の後退ラインから大きくずれています。")

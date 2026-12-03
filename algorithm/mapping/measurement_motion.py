@@ -5,6 +5,7 @@ from time import monotonic
 
 from algorithm.mapping.drive_limits import heading_vector
 from algorithm.mapping.measurement_geometry import angle_error, position_on_axis
+from hardware.step_detection import DriveSafetyPause
 
 
 # 添付の計測プログラムと同じ暫定値。実機の校正値が分かったら変更する。
@@ -49,9 +50,9 @@ class MeasurementMotion:
             while True:
                 travel, cross = position_on_axis(state.position, start.position, heading)
                 if not -10.0 <= travel <= MAX_SCAN_MM or monotonic() >= deadline:
-                    raise RuntimeError("段差探索の距離または時間の上限に達しました。")
+                    raise DriveSafetyPause("段差探索の距離または時間の上限に達しました。")
                 if abs(cross) > MAX_SCAN_CROSS_MM:
-                    raise RuntimeError("段差探索中に進行ラインから外れました。")
+                    raise DriveSafetyPause("段差探索中に進行ラインから外れました。")
                 self._steer(state, heading, APPROACH_SPEED)
                 previous = state
                 state = self.read()
@@ -63,7 +64,7 @@ class MeasurementMotion:
         self._require_heading(state, heading, MAX_DETECTION_HEADING_ERROR_DEG)
         travel, cross = position_on_axis(state.position, start.position, heading)
         if not 0.0 <= travel <= MAX_SCAN_MM or abs(cross) > MAX_SCAN_CROSS_MM:
-            raise RuntimeError("段差検知時の位置が探索範囲の外にあります。")
+            raise DriveSafetyPause("段差検知時の位置が探索範囲の外にあります。")
         return _interpolate_edge(previous, state)
 
     def move(self, heading, distance, *, position_tolerance=0.0):
@@ -85,19 +86,19 @@ class MeasurementMotion:
                 along, cross = position_on_axis(state.position, start.position, heading)
                 progress = direction * along
                 if abs(cross) > max_cross or not -10.0 <= progress <= distance + overrun:
-                    raise RuntimeError(
+                    raise DriveSafetyPause(
                         "移動中の横ずれ、または移動距離が許容範囲を超えました。"
                         f" (進み={progress:.1f}/{distance:.1f}mm, 横ずれ={cross:+.1f}mm)"
                     )
                 if not state.cliff_detected:
                     cliff_cleared = True
                 elif cliff_cleared or progress > 60.0:
-                    raise RuntimeError("移動中に段差を検知しました。")
+                    raise DriveSafetyPause("移動中に段差を検知しました。")
                 remaining = distance - progress
                 if remaining <= position_tolerance:
                     break
                 if monotonic() >= deadline:
-                    raise RuntimeError("指定した距離の移動が時間切れになりました。")
+                    raise DriveSafetyPause("指定した距離の移動が時間切れになりました。")
 
                 # 目標手前で減速してブレーキ時の行き過ぎを抑える。
                 speed = TRAVEL_SLOW_SPEED if remaining <= TRAVEL_SLOW_ZONE_MM else TRAVEL_SPEED
@@ -111,7 +112,7 @@ class MeasurementMotion:
         along, cross = position_on_axis(state.position, start.position, heading)
         final_progress = direction * along
         if final_progress > distance + overrun or abs(cross) > max_cross:
-            raise RuntimeError(
+            raise DriveSafetyPause(
                 "停止後の位置が移動の許容範囲を超えています。"
                 f" (行き過ぎ={final_progress - distance:+.1f}mm, 横ずれ={cross:+.1f}mm)"
             )
@@ -149,7 +150,7 @@ class MeasurementMotion:
                 aim, min(deadline, monotonic() + 9.0), 10.0, 8.0, 4.0, TURN_FINAL_TOLERANCE_DEG,
             )
 
-        raise RuntimeError("再調整しても旋回角度が許容範囲に入りませんでした。")
+        raise DriveSafetyPause("再調整しても旋回角度が許容範囲に入りませんでした。")
 
     def _turn_phase(self, target, deadline, speed, slow_speed, slow_zone, tolerance, initial_direction=None):
         started = False
@@ -161,7 +162,7 @@ class MeasurementMotion:
                 if abs(error) <= tolerance:
                     return state.heading_deg
                 if monotonic() >= deadline:
-                    raise RuntimeError(f"旋回が時間切れになりました。残り角度 {error:+.1f}°")
+                    raise DriveSafetyPause(f"旋回が時間切れになりました。残り角度 {error:+.1f}°")
 
                 direction = 1 if error > 0 else -1
                 if initial_direction is not None and abs(error) >= 150.0:
@@ -193,12 +194,12 @@ class MeasurementMotion:
     def _require_heading(self, state, heading, tolerance=3.0):
         error = angle_error(heading, state.heading_deg)
         if abs(error) > tolerance:
-            raise RuntimeError(f"計測中の進行方向が目標から {error:+.1f}° ずれています。")
+            raise DriveSafetyPause(f"計測中の進行方向が目標から {error:+.1f}° ずれています。")
         return error
 
     def _require_clear(self, state):
         if state.cliff_detected:
-            raise RuntimeError("端探索以外の動作中に段差を検知しました。")
+            raise DriveSafetyPause("端探索以外の動作中に段差を検知しました。")
 
     def _settle(self, seconds, *, allow_cliff=False):
         deadline = monotonic() + seconds
@@ -225,9 +226,9 @@ def _interpolate_edge(clear, detected):
     gap = dist(_sensor_position(clear.position, clear.heading_deg),
                _sensor_position(detected.position, detected.heading_deg))
     if not 0 <= elapsed <= MAX_BRACKET_SECONDS or gap > MAX_BRACKET_MM:
-        raise RuntimeError("段差検知前後の状態の間隔が広く、端の位置を確定できません。")
+        raise DriveSafetyPause("段差検知前後の状態の間隔が広く、端の位置を確定できません。")
     if elapsed == 0 and not 0 < gap <= 2.5:
-        raise RuntimeError("同じ受信時刻の状態から端の位置を確定できません。")
+        raise DriveSafetyPause("同じ受信時刻の状態から端の位置を確定できません。")
 
     x = (clear.position[0] + detected.position[0]) / 2
     y = (clear.position[1] + detected.position[1]) / 2

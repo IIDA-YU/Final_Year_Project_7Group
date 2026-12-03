@@ -1,8 +1,7 @@
 """実行モードと学習マップを選び、Cozmoに接続する。"""
 
 from functools import partial
-from math import degrees, isfinite, radians
-from time import monotonic, sleep
+from math import isfinite
 
 from algorithm.mapped_driving import (
     MIN_SENSOR_CLEARANCE_MM,
@@ -149,40 +148,28 @@ def _choose_number(prompt, largest):
 
 
 def _start_mode(robot, *, mode, drive_map, goal_mm):
-    from algorithm.mapped_driving import CUBE_CAMERA_PITCH_RAD, drive_on_map
-    from algorithm.mapping.table_measurement import MeasurementMap, measure_table
-    from algorithm.virtual_pheromones.pheromone_field import PheromoneField
-    from algorithm.virtual_pheromones.pheromone_navigation import (
-        drive_with_pheromones,
-    )
     from camera.camera_movie import show_camera
-    from camera.pawn_detection import PawnCamera
     from telecommunication.config import TELECOM_CONFIG
 
     pawn_camera = None
     pheromone_field = None
+    head_angle = None
 
     if mode == 1:
+        from algorithm.mapping.table_measurement import MeasurementMap, measure_table
+
         map_data = MeasurementMap()
         drive = partial(measure_table, map_data=map_data)
     elif mode == 2:
-        read_calibration = getattr(robot, "read_camera_calibration", None)
-        if read_calibration is not None:
-            read_calibration(timeout=2.0)
-        robot.set_head_angle(CUBE_CAMERA_PITCH_RAD)
-        deadline = monotonic() + 2.0
-        while abs(robot.head_angle.radians - CUBE_CAMERA_PITCH_RAD) > radians(1.0):
-            if monotonic() >= deadline:
-                angle = degrees(robot.head_angle.radians)
-                print(f"カメラが目標角度に届いていないため、現在の角度（{angle:.1f}°）で試験を続けます。")
-                break
-            sleep(0.05)
+        from algorithm.mapped_driving import CUBE_CAMERA_PITCH_RAD, drive_on_map
+
+        head_angle = CUBE_CAMERA_PITCH_RAD
         map_data = drive_map
         drive = partial(drive_on_map, drive_map=drive_map)
     else:
-        read_calibration = getattr(robot, "read_camera_calibration", None)
-        if read_calibration is not None:
-            read_calibration(timeout=2.0)
+        from algorithm.virtual_pheromones.pheromone_field import PheromoneField
+        from algorithm.virtual_pheromones.pheromone_navigation import drive_with_pheromones
+        from camera.pawn_detection import PawnCamera
 
         map_data = drive_map
         pawn_camera = PawnCamera()
@@ -218,6 +205,7 @@ def _start_mode(robot, *, mode, drive_map, goal_mm):
         show_map=True,
         telecom_config=TELECOM_CONFIG,
         map_data=map_data,
+        head_angle=head_angle,
         pawn_camera=pawn_camera,
         pheromone_field=pheromone_field,
     )

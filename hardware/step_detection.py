@@ -18,6 +18,10 @@ UNSAFE_STATUS = (
 )
 
 
+class DriveSafetyPause(Exception):
+    """走行の前提が崩れたため、車輪を止めて操作画面で待機する。"""
+
+
 @dataclass(frozen=True)
 class StepReading:
     cliff_detected: bool
@@ -60,15 +64,15 @@ class StepDetector:
                 timeout=STATE_TIMEOUT_SECONDS
             )
         except Empty:
-            raise RuntimeError("Cozmoの状態を受信できません。") from None
+            raise DriveSafetyPause("Cozmoの状態を受信できません。") from None
 
         if monotonic() - received_at > STATE_TIMEOUT_SECONDS:
-            raise RuntimeError("Cozmoの状態更新が遅れています。")
+            raise DriveSafetyPause("Cozmoの状態更新が遅れています。")
 
         x, y = pose.position.x, pose.position.y
         heading = pose.rotation.angle_z.degrees
         if not pose.is_valid or not all(isfinite(value) for value in (x, y, heading)):
-            raise RuntimeError("Cozmoの位置や向きを取得できません。")
+            raise DriveSafetyPause("Cozmoの位置や向きを取得できません。")
 
         return StepReading(
             cliff_detected=bool(status & RobotStatusFlag.CLIFF_DETECTED),
