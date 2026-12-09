@@ -4,6 +4,7 @@ from dataclasses import replace
 from math import dist, radians
 from threading import Lock
 
+from algorithm.mapping.drive_limits import rotate_point
 from algorithm.mapping.measurement_geometry import fit_baseline, measured_bounds, position_on_axis
 from algorithm.mapping.measurement_motion import SENSOR_FORWARD_MM, MeasurementMotion
 from algorithm.mapping.table_bounds import TableBounds
@@ -25,7 +26,8 @@ class MeasurementMap:
     def __init__(self):
         self._lock = Lock()
         self._origin = None
-        self._start_heading = None
+        self._raw_start_heading = None
+        self._start_heading = 0.0
         self._pose = None
         self._trail = []
         self._edges = []
@@ -36,14 +38,16 @@ class MeasurementMap:
         with self._lock:
             if self._origin is None:
                 self._origin = state.position
-                self._start_heading = state.heading_deg
-            x = state.position[0] - self._origin[0]
-            y = state.position[1] - self._origin[1]
+                self._raw_start_heading = state.heading_deg
+            dx = state.position[0] - self._origin[0]
+            dy = state.position[1] - self._origin[1]
+            x, y = rotate_point((dx, dy), -self._raw_start_heading)
+            heading = (state.heading_deg - self._raw_start_heading + 180.0) % 360.0 - 180.0
             point = (x, y)
-            self._pose = (x, y, radians(state.heading_deg))
+            self._pose = (x, y, radians(heading))
             if not self._trail or dist(self._trail[-1], point) >= TRAIL_INTERVAL_MM:
                 self._trail.append(point)
-        return replace(state, position=point)
+        return replace(state, position=point, heading_deg=heading)
 
     def record_edge(self, point):
         with self._lock:

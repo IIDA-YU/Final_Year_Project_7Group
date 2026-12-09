@@ -9,12 +9,12 @@ from algorithm.mapping.measurement_geometry import angle_error, position_on_axis
 
 # 添付の計測プログラムと同じ暫定値。実機の校正値が分かったら変更する。
 SENSOR_FORWARD_MM = 17.5
-APPROACH_SPEED = 30.0
+APPROACH_SPEED = 24.0
 TRAVEL_SPEED = 45.0
 TRAVEL_SLOW_SPEED = 22.0
 TRAVEL_SLOW_ZONE_MM = 25.0
-COMMAND_INTERVAL_SECONDS = 0.06
-HEADING_GAIN = 1.2
+COMMAND_INTERVAL_SECONDS = 0.04
+HEADING_GAIN = 2.2
 MAX_HEADING_ERROR_DEG = 18.0
 MAX_SCAN_MM = 950.0
 MAX_SCAN_SECONDS = 65.0
@@ -52,7 +52,8 @@ class MeasurementMotion:
                     raise RuntimeError("段差探索の距離または時間の上限に達しました。")
                 if abs(cross) > MAX_SCAN_CROSS_MM:
                     raise RuntimeError("段差探索中に進行ラインから外れました。")
-                self._steer(state, heading, APPROACH_SPEED)
+                bias = _clamp(degrees(atan2(-cross, 120.0)), 4.0)
+                self._steer(state, heading + bias, APPROACH_SPEED)
                 previous = state
                 state = self.read()
                 if state.cliff_detected:
@@ -187,7 +188,7 @@ class MeasurementMotion:
 
     def _steer(self, state, heading, speed):
         error = self._require_heading(state, heading, MAX_HEADING_ERROR_DEG)
-        correction = _clamp(HEADING_GAIN * error, 12.0)
+        correction = _clamp(HEADING_GAIN * error, 16.0)
         self._command(speed - correction, speed + correction)
 
     def _require_heading(self, state, heading, tolerance=3.0):

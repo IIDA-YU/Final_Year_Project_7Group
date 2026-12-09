@@ -140,7 +140,7 @@ class ArucoCoordinateTracker:
     def _tracker_loop(self):
         while self.running:
             with self._lock:
-                raw_image = self._latest_raw_image
+              raw_image = self._latest_raw_image
 
             if raw_image is not None:
                 try:

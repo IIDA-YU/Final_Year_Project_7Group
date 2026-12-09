@@ -10,7 +10,7 @@ from ultralytics import YOLO
 LEARNING_DATA_DIR = Path(__file__).resolve().parent.parent / "learningData"
 
 # 信頼度がこの値以上の物体を表示する。大きくすると判定が厳しくなる。
-CONFIDENCE_THRESHOLD = 0.5
+CONFIDENCE_THRESHOLD = 0.70
 PAWN_MODEL_FILENAME = "best_chess_4.0.pt"
 
 # ファイル名、画面に表示する名前、枠の色（RGB）の順。

@@ -25,15 +25,17 @@ MIN_SENSOR_CLEARANCE_MM = 30.0
 STOP_MARGIN_MM = 10.0
 TURN_MARGIN_MM = 15.0
 FORWARD_LOOKAHEAD_MM = FORWARD_SPEED_MMPS * 1.0
-START_SEARCH_RADIUS_MM = 150.0
+START_SEARCH_RADIUS_MM = 220.0
 START_STANDOFF_MM = 75.0
 CUBE_STANDOFF_MM = 95.0
 MAX_STEP_MM = 25.0
 MIN_STEP_MM = 5.0
 OBSERVATION_TIMEOUT_SECONDS = 5.0
+OBSERVE_RETRY_SECONDS = 0.9
 RUN_TIMEOUT_SECONDS = 180.0
 MARKER_TIMEOUT_SECONDS = 5.0
-MARKER_CUBE_MATCH_MM = 50.0
+MARKER_CUBE_MATCH_MM = 120.0
+CUBE_TRACK_MATCH_MM = 180.0
 FRONT_WAYPOINT_TOLERANCE_MM = 8.0
 FRONT_HANDOFF_LATERAL_MM = 20.0
 FRONT_HANDOFF_HEADING_DEG = 22.0
@@ -55,8 +57,8 @@ PICKUP_RECHECK_MM = 68.0
 PICKUP_CONTACT_MM = 47.0
 PICKUP_CREEP_MM = 8.0
 PICKUP_SPEED_MMPS = 30.0
-PICKUP_HEADING_TOLERANCE_DEG = 6.0
-PICKUP_AIM_TOLERANCE_DEG = 3.5
+PICKUP_HEADING_TOLERANCE_DEG = 9.0
+PICKUP_AIM_TOLERANCE_DEG = 5.5
 PRECISE_TURN_TOLERANCE_DEG = 1.5
 PICKUP_HEAD_ANGLE_RAD = radians(-17.0)
 PICKUP_RETRY_BACKOFF_MM = 55.0
@@ -197,6 +199,7 @@ def acquire_and_pickup_cube(
     scan_step = 0
     previous_cube = None
     clipped_backoffs = 0
+    lost_retries = 0
 
     while True:
         state, cube, latest_frame = _observe_cube(
@@ -206,6 +209,7 @@ def acquire_and_pickup_cube(
             if previous_cube is None:
                 drive_map.set_status("Approaching Start cube")
             previous_cube = cube
+            lost_retries = 0
             gap = dist(state.position, cube) - CUBE_STANDOFF_MM
             if gap <= MIN_STEP_MM:
                 drive_map.correct_start(cube)
@@ -241,6 +245,27 @@ def acquire_and_pickup_cube(
                 return state, None, None
 
             if previous_cube is not None:
+                if lost_retries < 2:
+                    lost_retries += 1
+                    back_clear = table.approaching_edge(
+                        state.position, state.heading_deg + 180.0, inset_mm=inset
+                    ).travel_mm
+                    backoff = min(35.0, max(0.0, back_clear - STOP_MARGIN_MM))
+                    if backoff >= 15.0:
+                        drive_map.set_status("Backing up to reacquire cube")
+                        state = _advance_step(
+                            robot, read_aligned, state, backoff, speed=-FORWARD_SPEED_MMPS
+                        )
+                    if min(table.clearances(state.position)) > inset:
+                        state = _turn_toward(
+                            robot,
+                            read_aligned,
+                            state,
+                            table,
+                            inset,
+                            _bearing(state.position, previous_cube),
+                        )
+                    continue
                 if raise_on_not_found:
                     raise RuntimeError("接近中にStartキューブを見失いました。")
                 print("⚠️ 接近中にStartキューブを見失いました。")
@@ -381,25 +406,34 @@ def _advance_step(robot, read, state, distance, *, speed=FORWARD_SPEED_MMPS):
 
 
 def _observe_cube(read, drive_map, target, previous_cube):
-    # 制動後の映像だけ使い、移動中の古い検知枠を現在位置と組み合わせない。
+    # 制動後の映像だけ使い、1フレームの検知抜けで即見失わないよう複数フレーム確認する。
     stopped_at = monotonic()
+    first_frame_at = None
+    last_frame_at = stopped_at
+    latest_frame = None
+    retry_window = OBSERVE_RETRY_SECONDS if previous_cube is not None else 0.35
+
     while True:
         state = read()
         _, frame = drive_map.cube_frame()
         now = monotonic()
-        if frame is not None and frame.received_at >= max(stopped_at, now - 2.0):
+        if frame is not None and frame.received_at > max(last_frame_at, now - 2.0):
+            last_frame_at = frame.received_at
+            latest_frame = frame
+            if first_frame_at is None:
+                first_frame_at = now
             candidates = (
                 point for point in _cube_positions(state, *frame.size, frame.boxes, frame.pitch_rad)
                 if dist(point, target) <= START_SEARCH_RADIUS_MM
-                and min(drive_map.table.clearances(point)) > 0
-                and (previous_cube is None or dist(point, previous_cube) <= 60.0)
+                and min(drive_map.table.clearances(point)) > -25.0
+                and (previous_cube is None or dist(point, previous_cube) <= CUBE_TRACK_MATCH_MM)
             )
             reference = previous_cube if previous_cube is not None else target
-            return (
-                state,
-                min(candidates, key=lambda point: dist(point, reference), default=None),
-                frame,
-            )
+            found = min(candidates, key=lambda point: dist(point, reference), default=None)
+            if found is not None:
+                return state, found, frame
+        if first_frame_at is not None and now - first_frame_at >= retry_window:
+            return state, None, latest_frame
         if now - stopped_at >= OBSERVATION_TIMEOUT_SECONDS:
             raise RuntimeError("キューブ検知用の新しい映像を受信できません。")
 

@@ -430,7 +430,9 @@ class CoordCommunication:
             except Exception as e:
                 print(f"応答処理エラー ({sender_addr}): {e}")
 
-    def exchange_data(self, target_ip, x, y, robot_id=None, extra_data=None):
+    def exchange_data(
+        self, target_ip, x, y, robot_id=None, extra_data=None, *, quiet_on_error=False
+    ):
         send_id = robot_id or self.robot_id
         my_packet = self._build_my_packet(
             x=x, y=y, extra_data=extra_data, mode="encounter"
@@ -471,7 +473,7 @@ class CoordCommunication:
                     return peer_msg
                 return True
         except Exception as e:
-            if is_bt:
+            if is_bt and not quiet_on_error:
                 print(f"⚠️ Bluetooth通信失敗 ({target_ip}): {e}")
             return None
 
